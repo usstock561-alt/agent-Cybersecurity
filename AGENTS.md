@@ -9,7 +9,8 @@
 2. 옵션 없이 실행합니다. 맥·리눅스는 `python3 agent_checkup.py --no-open`, 윈도우는 `py agent_checkup.py --no-open`입니다.
 3. 만들어진 `agent_checkup_날짜.html`을 읽고 "바로 조치", "주의", "참고" 순으로 쉬운 말로 설명합니다.
 4. 결과지의 "점검 못 함" 항목도 함께 알립니다. 샌드박스 때문에 읽지 못한 항목이 있으면 사용자가 터미널에서 직접 실행하도록 안내합니다.
-5. 복구를 원하면 사용자가 터미널에서 직접 실행할 명령을 알려 줍니다. 맥·리눅스는 `python3 agent_checkup.py --fix`, 윈도우는 `py agent_checkup.py --fix`입니다.
+5. 도구가 볼 수 없는 항목은 `docs/CHECKLIST.md`의 "직접 점검"을 바탕으로 사용자에게 물어봅니다. 한 번에 서너 개씩 묻고, 비밀번호나 키 값은 묻지 않습니다.
+6. 복구를 원하면 사용자가 터미널에서 직접 실행할 명령을 알려 줍니다. 맥·리눅스는 `python3 agent_checkup.py --fix`, 윈도우는 `py agent_checkup.py --fix`입니다.
 
 ## 하지 말 것
 
@@ -30,4 +31,5 @@
 
 - 외부 패키지와 네트워크 기능을 추가하지 않습니다. Python 3.8에서도 동작해야 합니다.
 - 발견한 키의 값을 화면, 결과지, 익명 파일 어디에도 남기지 않습니다.
+- 점검 규칙을 바꾸면 `python3 tools/build_checklist.py`로 체크리스트를 다시 만듭니다.
 - 바꾼 뒤 `python3 tests/test_checkup.py`를 실행합니다. 가짜 홈 폴더를 쓰므로 실제 설정은 바뀌지 않습니다.
