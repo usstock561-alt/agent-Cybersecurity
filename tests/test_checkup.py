@@ -292,6 +292,9 @@ def cli(*args, inp=""):
 
 
 modes = {str(q): q.stat().st_mode for q in d.rglob("*") if q.is_file()}
+zs0 = (d / ".zshrc").read_text(encoding="utf-8")
+st0_text = (d / ".claude/settings.json").read_text(encoding="utf-8")
+st0 = json.loads(st0_text)
 r0 = cli("--fix")
 check("응답이 없으면 아무것도 고치지 않음", snap(d) == before and r0.returncode == 0, r0.stderr)
 r1 = cli("--fix", "--share", "--deep", inp="y\n" * len(c.fixes) + "o\n" * len(c.found) + "y\n")
@@ -308,12 +311,52 @@ check("익명 파일에 이름·경로·주소·키가 없음", not leak and jso
 check("복구 확인이 결과지에 표시됨", (tmp / "r.html").read_text(encoding="utf-8").count("복구 확인") == len(c.fixes))
 bk = d / ".agent_checkup"
 check("백업은 본인만 읽을 수 있음", WIN or all(q.stat().st_mode & 0o077 == 0 for q in [bk] + [q for q in bk.rglob("*") if q.is_file()]))
-(d / ".zshrc").write_text((d / ".zshrc").read_text(encoding="utf-8") + "# 새 줄\n", encoding="utf-8")
+files = sorted(q.name for q in bk.rglob("*") if q.is_file())
+held = "".join(q.read_text(encoding="utf-8") for q in bk.rglob("*") if q.is_file())
+check("복구 기록에 원본 파일의 사본이 없고 키 값도 없음", files == ["manifest.json"] and not [k for k, v in KEYS.items() if v in held or v[:14] in held]
+      and "hooks" not in held and "format.sh" not in held, (files, held[:300]))
+zs = d / ".zshrc"
+zs.write_text("# 맨 위에 추가\n" + zs.read_text(encoding="utf-8") + "# 새 줄\n", encoding="utf-8")
+st["env"]["LATER"] = "1"
+(d / ".claude/settings.json").write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
 r2 = cli("--undo")
-check("나중에 바뀐 파일은 묻기 전에 덮지 않음", "# 새 줄" in (d / ".zshrc").read_text(encoding="utf-8"))
-r3 = cli("--undo", inp="y\n")
 now = {q: v for q, v in snap(d).items() if ".agent_checkup" not in q}
-check("되돌리면 원본·권한이 그대로 돌아옴", now == before and all(Path(q).stat().st_mode == m for q, m in modes.items()), r3.stderr)
+same = {q for q in now if now[q] == before.get(q)}
+moved = {Path(q).name for q in set(now) - same}
+st2 = json.loads((d / ".claude/settings.json").read_text(encoding="utf-8"))
+st2["env"].pop("LATER")
+check("되돌리면 고친 항목만 원래대로 돌아가고, 그 뒤의 변경은 남음", moved == {".zshrc", "settings.json"} and r2.returncode == 0
+      and zs.read_text(encoding="utf-8") == "# 맨 위에 추가\n" + zs0 + "# 새 줄\n" and st2 == st0, (moved, r2.stdout[-300:], r2.stderr))
+zs.write_text(zs0, encoding="utf-8")
+(d / ".claude/settings.json").write_text(st0_text, encoding="utf-8")
+now = {q: v for q, v in snap(d).items() if ".agent_checkup" not in q}
+check("나머지 파일은 글자 하나까지 원본과 같고 권한도 같음", now == before and all(Path(q).stat().st_mode == m for q, m in modes.items()), [q for q in now if now[q] != before.get(q)])
+R = ac.Repair
+bad = False
+for op, text in ((ac.json_set(("a",), False), json.dumps({"a": KEYS["generic"]})), (ac.json_drop_allow("Bash(x)"), json.dumps({"permissions": {"allow": ["Bash(y)"]}})),
+                 ({"kind": "text", "fn": lambda t: t.replace("KEY=" + KEYS["generic"], "")}, "export KEY=%s\n" % KEYS["generic"])):
+    try:
+        R.change(op, text)
+        bad = True
+    except ValueError:
+        pass
+check("기록에 남기면 안 되는 값이 걸리면 자동 복구를 하지 않음", not bad)
+for style in ('{"a": true, "b": "한글"}', '{"a":true,"b":"x"}\n', '{\n    "a": true,\n    "b": 1\n}\n', '{\n\t"a": true\n}'):
+    new, rec = R.change(ac.json_set(("a",), False), style)
+    check("형식 유지: %r" % style[:14], R.revert(json.loads(json.dumps(rec)), new) == style and json.loads(new)["a"] is False)
+hand = '{ "a": true,\n      "b": [1, 2] }'
+new, rec = R.change(ac.json_set(("a",), False), hand)
+check("손으로 맞춘 형식은 줄 모양이 달라져도 값은 그대로 되돌림", json.loads(R.revert(rec, new)) == json.loads(hand) and rec["style"]["exact"] is False)
+t6 = "alias a='claude -x --dangerously-skip-permissions -y'\nalias b='codex --yolo'\n"
+new, rec = R.change({"kind": "text", "fn": ac.drop_bypass}, t6)
+check("옵션 앞뒤에 다른 옵션이 있어도 되돌림", new == "alias a='claude -x -y'\nalias b='codex'\n" and R.revert(rec, "# 위\n" + new) == "# 위\n" + t6)
+lg = (tmp / "lg").resolve()
+w(lg / "a.json", '{"x": 2}')
+w(lg / ".agent_checkup/backup/20260101-000000-000000/000_a.json", '{"x": 1}')
+w(lg / ".agent_checkup/backup/20260101-000000-000000/manifest.json", [{"path": str(lg / "a.json"), "file": "000_a.json", "mode": 0o600, "after": ac.digest(lg / "a.json")}])
+check("이전 버전의 사본을 알아봄", len(R(lg).legacy()) == 1)
+R(lg).undo()
+check("이전 버전의 기록도 되돌리고, 되돌린 사본은 지움", (lg / "a.json").read_text(encoding="utf-8") == '{"x": 1}' and not (lg / ".agent_checkup/backup/20260101-000000-000000/000_a.json").exists() and not R(lg).legacy())
 w(d / ".claude/settings.json", '{\n // 주석\n "enableAllProjectMcpServers": true\n}')
 r4 = cli("--fix", inp="y\n" * 20)
 check("주석 있는 파일은 건드리지 않고 안내", "// 주석" in (d / ".claude/settings.json").read_text(encoding="utf-8") and "직접 고쳐" in r4.stdout, r4.stderr)
