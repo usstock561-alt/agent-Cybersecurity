@@ -1,0 +1,6 @@
+# 점검 결과에는 폴더와 프로젝트 이름이 들어 있으므로 올리지 않습니다
+agent_checkup_*.html
+agent_checkup_share*.json
+.agent_checkup/
+__pycache__/
+.DS_Store
