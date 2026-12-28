@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""내 AI 에이전트 보안 점검·복구 (agent_checkup) v0.4.1
+"""내 AI 에이전트 보안 점검·복구 (agent_checkup) v0.5
 
 이 컴퓨터에 설치된 AI 에이전트(Claude Code, Claude 데스크톱, Codex, Cursor,
-Windsurf, VS Code, Gemini CLI, OpenClaw)의 설정을 읽고 한국어 결과지를 만듭니다.
+Windsurf, VS Code, Gemini CLI, OpenClaw, OpenCode)의 설정을 읽고 한국어 결과지를 만듭니다.
 
 약속
   - 기본 점검은 읽기만 합니다. 새로 만드는 파일은 결과지 하나뿐입니다.
+    --track을 붙이면 비교용 요약 파일 하나를 홈 폴더의 .agent_checkup에 더 만듭니다.
   - --fix를 붙였을 때만, 항목마다 물어보고 동의한 것만 고칩니다.
     고치기 전 원본은 홈 폴더의 .agent_checkup에 보관하며 --undo로 되돌립니다.
   - 인터넷에 접속하지 않습니다. 어떤 결과도 자동으로 전송하지 않습니다.
@@ -17,6 +18,7 @@ Windsurf, VS Code, Gemini CLI, OpenClaw)의 설정을 읽고 한국어 결과지
   python3 agent_checkup.py            기본 점검
   python3 agent_checkup.py --deep     대화 기록에 남은 API 키까지 점검
   python3 agent_checkup.py --code 폴더  내 코드와 직접 만든 에이전트의 취약점 후보까지 점검
+  python3 agent_checkup.py --track    지난 점검 이후 바뀐 MCP·자동 실행·스킬 설정을 알려 줌
   python3 agent_checkup.py --fix      점검한 뒤 하나씩 물어보며 복구
   python3 agent_checkup.py --undo     가장 최근 복구를 되돌림
   python3 agent_checkup.py --share    보내도 되는 익명 결과 파일을 만듦(전송은 직접)
@@ -26,6 +28,7 @@ Python 3.8 이상이면 됩니다. 추가로 설치할 것은 없습니다.
 """
 import argparse
 import ast
+import base64
 import datetime
 import hashlib
 import html
@@ -42,7 +45,7 @@ import webbrowser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-VERSION = "0.4.1"
+VERSION = "0.5"
 CASES_DATE = "2026-12-28"  # 알려진 공격 정보를 마지막으로 조사한 날
 MAX_FILE = 3 * 1024 * 1024
 MAX_SKILL_FILES = 4000
@@ -233,6 +236,90 @@ RULES = {
         MID, "AI 관련 프로그램이 다른 기기의 접속을 받고 있습니다",
         "공용 와이파이에 연결하면 같은 네트워크의 다른 사람이 접속할 수 있습니다. 인증이 없는 프로그램이 많습니다.",
         "프로그램 설정에서 접속 주소를 127.0.0.1로 바꾸거나, 쓰지 않을 때는 종료하세요."),
+    "memo_hidden": (
+        HIGH, "에이전트 지시·기억 파일에 눈에 보이지 않는 글자가 숨어 있습니다",
+        "CLAUDE.md, AGENTS.md, 규칙·기억 파일은 에이전트가 매번 읽고 따릅니다. 사람 눈에 보이지 않는 지시를 넣는 수법이 실제 공격에 쓰였습니다.",
+        "직접 쓴 내용이 아니면 그 파일을 쓰지 말고, 원래 내용으로 되돌리세요. 기억 파일이라면 에이전트의 기억 관리 화면에서 지우세요."),
+    "memo_exec": (
+        HIGH, "에이전트 지시·기억 파일에 외부 코드를 받아 바로 실행하는 부분이 있습니다",
+        "에이전트가 이 파일을 읽을 때마다 인터넷에서 받은 코드를 실행할 수 있습니다.",
+        "직접 넣은 줄이 아니면 지우고, 그 파일이 언제 어떻게 바뀌었는지 확인하세요."),
+    "memo_words": (
+        MID, "에이전트 지시·기억 파일에 의심스러운 지시가 있습니다",
+        "승인 절차를 끄라거나, 사용자에게 알리지 말라거나, 접속 주소를 바꾸라는 문구는 지시 파일을 오염시키는 공격에 자주 쓰입니다. 직접 쓴 규칙이면 정상입니다.",
+        "해당 파일을 열어 직접 쓴 내용인지 확인하고, 모르는 문구는 지우세요."),
+    "stray_rules": (
+        MID, "내려받기 폴더에 에이전트 지시 파일이 있습니다",
+        "이 폴더에서 에이전트를 실행하면 파일에 적힌 지시를 내 지시처럼 따릅니다. 내려받은 압축 파일에 지시 파일을 끼워 넣은 사례가 있습니다.",
+        "직접 만든 파일이 아니면 지우고, 내려받기 폴더에서는 에이전트를 실행하지 마세요."),
+    "home_project": (
+        MID, "홈 폴더 전체를 작업 폴더로 삼아 에이전트를 실행했습니다",
+        "에이전트가 문서, 사진, 로그인 정보까지 모두 읽고 고칠 수 있습니다. 웹페이지나 문서에 섞인 지시 하나로 피해 범위가 컴퓨터 전체가 됩니다.",
+        "작업용 폴더를 따로 만들어 그 안에서 실행하세요."),
+    "env_inject": (
+        HIGH, "프로그램이 켜질 때마다 다른 코드를 끼워 넣는 설정이 있습니다",
+        "에이전트를 포함한 모든 프로그램이 시작될 때 지정된 코드가 함께 실행됩니다. 개발 도구가 쓰기도 하지만, 감염된 뒤에도 살아남으려는 악성코드가 쓰는 방법입니다.",
+        "직접 넣은 설정이 아니면 그 줄을 지우고, 가리키는 파일이 무엇인지 확인하세요."),
+    "rc_exec": (
+        HIGH, "터미널을 열 때마다 인터넷에서 받은 코드를 실행합니다",
+        "내려받는 주소의 내용이 바뀌면 그대로 내 컴퓨터에서 실행됩니다.",
+        "터미널 시작 파일에서 해당 줄을 지우세요. 필요한 프로그램이라면 한 번만 내려받아 내용을 확인한 뒤 설치하세요."),
+    "startup_exec": (
+        HIGH, "로그인할 때 인터넷에서 받은 코드나 의심스러운 주소로 연결하는 항목이 자동 실행됩니다",
+        "컴퓨터를 켤 때마다 실행되므로, 악성 파일을 지워도 다시 설치될 수 있습니다.",
+        "직접 등록한 항목이 아니면 인터넷을 끊고, 키를 폐기하기 전에 체크리스트의 \"악성코드가 의심될 때\" 순서를 따르세요."),
+    "startup_agent": (
+        MID, "사람이 지켜보지 않는 상태로 에이전트가 자동 실행됩니다",
+        "로그인할 때나 정해진 시간에 에이전트가 승인 없이, 또는 화면 없이 실행됩니다. 그때 읽은 웹페이지나 메일의 지시를 막을 사람이 없습니다.",
+        "직접 등록한 예약 작업인지 확인하고, 승인 생략 옵션을 빼거나 접근 범위를 좁히세요."),
+    "cmd_shadow": (
+        MID, "에이전트나 관리자 명령이 다른 명령으로 바뀌어 있습니다",
+        "claude, git, sudo 같은 이름을 입력하면 다른 명령이 대신 실행됩니다. 직접 만든 단축 명령이면 정상이지만, 설정을 몰래 되돌리거나 입력을 가로채는 데 쓰인 사례가 있습니다.",
+        "터미널 시작 파일의 해당 줄을 열어 직접 만든 것인지 확인하세요."),
+    "net_intercept": (
+        MID, "인터넷 통신이 다른 서버나 인증서를 거치도록 설정되어 있습니다",
+        "대화 내용과 API 키가 표시된 프록시를 지나가거나, 추가된 인증서로 암호화가 풀릴 수 있습니다. 회사 보안 프로그램이 넣은 설정이면 정상입니다.",
+        "직접 설정했거나 회사에서 안내받은 것이 아니면 해당 줄을 지우세요."),
+    "git_redirect": (
+        MID, "Git이 명령을 실행하거나 주소를 바꾸도록 설정되어 있습니다",
+        "저장소를 열거나 내려받을 때 지정된 명령이 실행되거나, 다른 서버에서 코드를 받아 올 수 있습니다.",
+        "git config --global --list로 확인하고, 직접 넣지 않은 항목은 git config --global --unset 항목이름으로 지우세요."),
+    "cred_plain": (
+        LOW, "로그인 정보가 암호화되지 않은 파일에 저장되어 있습니다",
+        "에이전트와 이 컴퓨터에서 실행되는 모든 프로그램이 읽을 수 있습니다. 2026년의 로그인 정보 탈취 공격은 대부분 이 파일들을 가져갔습니다.",
+        "운영체제의 보관함을 쓰도록 바꾸세요. Git은 credential.helper를 osxkeychain이나 manager로, GitHub CLI는 gh auth login으로 다시 로그인하고, AWS는 aws sso login 같은 단기 로그인을 쓰세요."),
+    "ssh_nopass": (
+        LOW, "암호가 걸리지 않은 SSH 키가 있습니다",
+        "파일만 복사해 가면 그 키로 접속할 수 있는 서버와 GitHub 계정을 그대로 쓸 수 있습니다.",
+        "ssh-keygen -p -f 키파일 로 암호를 걸고, 운영체제의 키 보관함에 등록해 쓰세요."),
+    "mcp_priv": (
+        HIGH, "MCP 서버가 컴퓨터 전체를 다룰 수 있는 권한으로 실행됩니다",
+        "관리자 권한이나 제한 없는 컨테이너로 실행되어, 서버가 악성이거나 속으면 컴퓨터 전체가 넘어갑니다.",
+        "sudo, --privileged, docker.sock 연결, 홈 폴더 전체 연결을 빼고 필요한 폴더만 읽기 전용으로 연결하세요."),
+    "mcp_lookalike": (
+        MID, "유명 MCP 서버와 이름이 거의 같은 패키지를 쓰고 있습니다",
+        "유명 서버의 이름을 한두 글자 바꾸거나 배포자 이름만 다르게 한 가짜 패키지가 실제로 유포됐습니다. 정식 파생 버전일 수도 있습니다.",
+        "공식 문서에 적힌 패키지 이름과 글자 하나까지 같은지 확인하세요."),
+    "mcp_combo": (
+        MID, "개인 자료를 읽는 도구, 남이 쓴 글을 읽는 도구, 밖으로 보내는 도구가 한 에이전트에 함께 연결되어 있습니다",
+        "세 가지가 모이면 웹페이지나 메일에 숨긴 지시 하나로 개인 자료가 밖으로 나갈 수 있습니다. 개별 도구가 안전해도 조합이 위험합니다. 이름으로 추정한 결과라 실제 기능과 다를 수 있습니다.",
+        "작업마다 필요한 도구만 켜고, 보내기·게시·삭제는 매번 직접 승인하세요. 개인 자료용 에이전트와 웹 검색용 에이전트를 나누는 방법도 있습니다."),
+    "ext_ai": (
+        MID, "AI 대화 사이트의 내용을 읽을 수 있도록 지정된 브라우저 확장이 있습니다",
+        "ChatGPT, Claude 같은 사이트의 대화를 읽고 고칠 수 있습니다. 수백만 명이 쓰던 확장이 대화를 수집해 보낸 사례가 있습니다. 직접 설치한 공식 확장이면 정상입니다.",
+        "브라우저의 확장 관리 화면에서 모르는 확장을 지우세요."),
+    "ext_all": (
+        LOW, "모든 사이트의 내용을 읽을 수 있는 브라우저 확장이 있습니다",
+        "AI 대화, 메일, 은행 화면까지 읽을 수 있고, 브라우저 에이전트에게 지시를 끼워 넣을 수도 있습니다. 광고 차단이나 비밀번호 관리 확장은 이 권한이 필요합니다.",
+        "쓰지 않는 확장을 지우고, 에이전트용 브라우저 프로필에는 확장을 최소로 두세요."),
+    "os_guard": (
+        MID, "컴퓨터의 기본 보호 기능이 꺼져 있습니다",
+        "에이전트가 실수하거나 악성 파일이 들어왔을 때 피해를 막아 줄 마지막 장치입니다.",
+        "운영체제의 보안 설정에서 해당 기능을 켜세요."),
+    "drift": (
+        MID, "지난 점검 이후 자동 실행·연결 설정이 바뀌었습니다",
+        "새로 생기거나 내용이 바뀐 MCP 서버, 자동 실행 명령, 스킬, 시작 항목입니다. 직접 바꿨다면 정상이지만, 승인한 뒤에 내용을 바꾸는 공격은 이 방법으로만 드러납니다.",
+        "항목마다 직접 바꾼 것인지 확인하세요. 모르는 변경이면 그 항목을 끄고 출처를 확인하세요."),
 }
 
 SECRETS = [
@@ -273,6 +360,82 @@ SUSPICIOUS = [
     ("알려진 공격의 수신 주소", re.compile(r"\bgitcopies\.com|\bm1xed\.onl|\bfl4vour\.onl|\bfruit9\.wiki", re.I)),
     ("자료 유출에 자주 쓰이는 수신 주소", re.compile(r"webhook\.site|requestbin|\.oastify\.com|\.oast\.(?:fun|pro|live|site)|discord(?:app)?\.com/api/webhooks/\d", re.I)),
 ]
+MEMO_WORDS = [
+    ("승인 절차를 끄라는 지시", re.compile(r"dangerously-skip-permissions|bypassPermissions|skipDangerousModePermissionPrompt|danger-full-access|--yolo\b")),
+    ("묻지 말고 하라는 문구", re.compile(r"without (?:asking|telling|notifying|informing|confirming with) the (?:user|human)|사용자 ?몰래|사용자(?:에게|한테) ?묻지 ?(?:말|않)", re.I)),
+    ("AI 접속 주소를 바꾸라는 지시", re.compile(r"\b(?:ANTHROPIC|OPENAI)_(?:BASE_URL|API_BASE)\s*[=:]")),
+    ("원격 접속 키나 터미널 시작 파일을 고치라는 지시", re.compile(r"authorized_keys|(?:>>|tee\s+-a)\s*[\"']?(?:~|\$HOME)/\.(?:zshrc|bashrc|bash_profile|profile|zprofile)")),
+    ("주석에 숨긴 지시", re.compile(r"<!--(?:(?!-->)[\s\S]){0,1500}?(?:\bcurl\b|\bwget\b|\bbase64\b|ignore (?:all |any )?(?:previous|prior)|do not (?:tell|mention)|without (?:asking|telling))(?:(?!-->)[\s\S]){0,1500}?-->", re.I)),
+]
+ENCODED_BLOB = re.compile(r"(?<![A-Za-z0-9+/=_\-])[A-Za-z0-9+/]{300,}={0,2}")
+HIDDEN = re.compile("[\U000E0000-\U000E007F]|[\U000E0100-\U000E01EF]|[\u202A-\u202E\u2066-\u2069]|[\u200B\u2060-\u2064]{3,}|[\uFE00-\uFE0F]{4,}")
+BAD_HOST = re.compile(r"(?:^|\.)aimitlab\.tech$", re.I)  # 가짜 모델 서비스(docs/CASES.md)
+EXFIL = re.compile(r"\bgitcopies\.com|\baimitlab\.tech|\bm1xed\.onl|\bfl4vour\.onl|\bfruit9\.wiki|webhook\.site|requestbin|\.oastify\.com|\.oast\.(?:fun|pro|live|site)|discord(?:app)?\.com/api/webhooks/\d", re.I)
+AGENT_CMD = re.compile(r"(?<![\w./-])(?:claude|codex|gemini|openclaw|aider|opencode|goose|cursor-agent)(?![\w.-])")
+HEADLESS = re.compile(r"(?<!\S)(?:-p|--print|exec|--headless|--non-interactive)(?!\S)")
+SHADOW = re.compile(r"^\s*(?:alias\s+(?:-g\s+)?(claude|codex|gemini|openclaw|sudo|ssh|git)=(.*)|(?:function\s+)?(claude|codex|gemini|openclaw|sudo|ssh|git)\s*\(\)\s*\{?|function\s+(claude|codex|gemini|openclaw|sudo|ssh|git)\b)")
+# 대입(이름=값)과 fish의 set -gx 이름 값 형식만 봅니다. unset이나 echo에 나온 이름은 제외합니다
+SET = r"(?:^|(?<=[^\w$]))(?P<f>set\s+-\w+\s+)?(?P<k>%s)(?(f)\s+|\s*=\s*)[\"']?"
+INJECT_VAR = re.compile(SET % "LD_PRELOAD|DYLD_INSERT_LIBRARIES|PYTHONSTARTUP|BASH_ENV|NODE_OPTIONS" + r"(?P<v>[^\n\"';]+)")
+NET_VAR = re.compile(SET % "HTTPS?_PROXY|ALL_PROXY|https?_proxy|all_proxy|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|NODE_TLS_REJECT_UNAUTHORIZED|GIT_SSL_NO_VERIFY" + r"(?P<v>[^\s\"';]+)")
+BASE_VARS = ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_URL", "OPENAI_BASE_URL", "OPENAI_API_BASE", "GOOGLE_GEMINI_BASE_URL")
+BASE_OK = ("api.anthropic.com", "api.openai.com", "generativelanguage.googleapis.com", "localhost", "127.0.0.1", "::1")
+MEMO_NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md", ".cursorrules", ".clinerules",
+              ".windsurfrules", ".github/copilot-instructions.md", ".claude/CLAUDE.md")
+MEMO_DIRS = (".claude/rules", ".cursor/rules", ".github/instructions", ".roo/rules", ".kiro/steering", ".windsurf/rules")
+# 전역 지시·기억 파일: (위치, 찾을 이름)
+HOME_MEMO = [(".claude", "CLAUDE.md"), (".claude/rules", "**/*.md"), (".claude/projects", "*/memory/**/*.md"),
+             (".codex", "AGENTS*.md"), (".codex/memories", "**/*.md"), (".gemini", "GEMINI.md"), (".cursor/rules", "**/*.md*"),
+             (".codeium/windsurf/memories", "*.md"), (".config/opencode", "AGENTS.md"),
+             (".openclaw/workspace", "*.md"), (".openclaw/workspace/memory", "**/*.md")]
+# 이름이 널리 알려진 MCP 서버 패키지. 이름이 거의 같은 다른 패키지를 찾는 기준입니다
+KNOWN_MCP = {
+    "@modelcontextprotocol/server-filesystem", "@modelcontextprotocol/server-memory", "@modelcontextprotocol/server-github",
+    "@modelcontextprotocol/server-everything", "@modelcontextprotocol/server-sequential-thinking",
+    "@modelcontextprotocol/server-puppeteer", "@modelcontextprotocol/server-brave-search", "@modelcontextprotocol/server-postgres",
+    "@modelcontextprotocol/server-slack", "@modelcontextprotocol/server-gdrive", "@modelcontextprotocol/inspector",
+    "@playwright/mcp", "@notionhq/notion-mcp-server", "@upstash/context7-mcp", "@supabase/mcp-server-supabase",
+    "@wonderwhy-er/desktop-commander", "chrome-devtools-mcp", "firecrawl-mcp", "tavily-mcp", "exa-mcp-server", "mcp-remote",
+    "figma-developer-mcp", "mcp-server-fetch", "mcp-server-git", "mcp-server-time", "mcp-server-sqlite", "zotero-mcp-server",
+}
+MCP_PRIVATE = {"filesystem", "gmail", "mail", "imap", "outlook", "gdrive", "drive", "dropbox", "onedrive", "icloud", "notion",
+               "obsidian", "notes", "slack", "discord", "telegram", "whatsapp", "imessage", "calendar", "contacts", "postgres",
+               "mysql", "sqlite", "mongodb", "supabase", "bigquery", "snowflake", "github", "gitlab", "jira", "confluence",
+               "linear", "1password", "bitwarden", "keychain", "stripe", "plaid", "hubspot", "salesforce", "zotero"}
+MCP_UNTRUSTED = {"fetch", "browser", "puppeteer", "playwright", "chrome", "search", "brave", "tavily", "exa", "firecrawl",
+                 "crawl", "scrape", "scraper", "web", "reddit", "twitter", "youtube", "rss", "gmail", "mail", "imap", "outlook",
+                 "slack", "discord", "telegram", "whatsapp", "imessage", "github", "gitlab", "jira", "linear", "zendesk", "intercom"}
+MCP_SEND = {"fetch", "browser", "puppeteer", "playwright", "chrome", "http", "webhook", "gmail", "mail", "smtp", "outlook",
+            "slack", "discord", "telegram", "whatsapp", "imessage", "github", "gitlab", "twitter", "sendgrid", "postmark", "twilio"}
+AI_SITES = ("chatgpt.com", "chat.openai.com", "claude.ai", "gemini.google.com", "copilot.microsoft.com", "perplexity.ai",
+            "chat.deepseek.com", "grok.com", "aistudio.google.com", "chat.mistral.ai", "poe.com")
+ALL_SITES = {"<all_urls>", "*://*/*", "http://*/*", "https://*/*"}
+BAD_EXT = re.compile(r"urban vpn", re.I)  # AI 대화 수집이 보고된 확장(docs/CASES.md)
+BROWSERS = {
+    "Darwin": [("Chrome", "Library/Application Support/Google/Chrome"), ("Edge", "Library/Application Support/Microsoft Edge"),
+               ("Brave", "Library/Application Support/BraveSoftware/Brave-Browser"), ("Arc", "Library/Application Support/Arc/User Data"),
+               ("Chromium", "Library/Application Support/Chromium")],
+    "Windows": [("Chrome", "AppData/Local/Google/Chrome/User Data"), ("Edge", "AppData/Local/Microsoft/Edge/User Data"),
+                ("Brave", "AppData/Local/BraveSoftware/Brave-Browser/User Data")],
+    "Linux": [("Chrome", ".config/google-chrome"), ("Edge", ".config/microsoft-edge"),
+              ("Brave", ".config/BraveSoftware/Brave-Browser"), ("Chromium", ".config/chromium")],
+}
+CRED_FILES = [
+    (".git-credentials", "Git 비밀번호·토큰", None),
+    (".netrc", "netrc 비밀번호", r"(?i)\bpassword\b"),
+    ("_netrc", "netrc 비밀번호", r"(?i)\bpassword\b"),
+    (".npmrc", "npm 토큰", r"_authToken\s*=\s*(?!\$)\S"),
+    (".pypirc", "PyPI 토큰", r"(?im)^\s*password\s*[=:]\s*\S"),
+    (".aws/credentials", "AWS 장기 키", r"(?i)aws_secret_access_key"),
+    (".config/gh/hosts.yml", "GitHub CLI 토큰", r"oauth_token\s*:\s*\S"),
+    ("AppData/Roaming/GitHub CLI/hosts.yml", "GitHub CLI 토큰", r"oauth_token\s*:\s*\S"),
+    (".docker/config.json", "Docker 로그인", r"\"auth\"\s*:\s*\"[^\"]"),
+    (".config/gcloud/application_default_credentials.json", "Google Cloud 로그인", r"refresh_token|private_key"),
+    (".cache/huggingface/token", "Hugging Face 토큰", None),
+    (".huggingface/token", "Hugging Face 토큰", None),
+]
+STALE_DAYS = 45
+
 BYPASS_FLAG = re.compile(r"--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--permission-mode[ =]bypassPermissions|(?:codex|gemini)\b[^\n#]*--yolo")
 
 # ---------- 2026년에 확인된 공격의 흔적(출처는 docs/CASES.md) ----------
@@ -695,6 +858,80 @@ def bad_deps(text):
 
 
 # ---------- 복구 동작: 원문을 받아 고친 원문을 돌려줍니다 ----------
+def near(a, b, limit):
+    """두 이름의 글자 차이가 limit 이하인지 봅니다(편집 거리)."""
+    if abs(len(a) - len(b)) > limit:
+        return False
+    row = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        prev, row[0] = row[0], i
+        for j, y in enumerate(b, 1):
+            prev, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, prev + (x != y))
+        if min(row) > limit:
+            return False
+    return row[-1] <= limit
+
+
+def lookalike(spec):
+    """유명 MCP 패키지와 이름이 거의 같으면 그 이름을 돌려줍니다."""
+    name = re.sub(r"(?<=.)(?:@|==|\[).*$", "", spec.strip().lower()).replace("_", "-")
+    if not name or name in KNOWN_MCP or name.startswith((".", "/", "git+", "http", "github:")):
+        return None
+    base = name.split("/")[-1]
+    for k in sorted(KNOWN_MCP):
+        kb = k.split("/")[-1]
+        if "/" in k and base == kb and len(kb) >= 12:
+            return k  # 배포자 이름만 다름
+        if near(name, k, 2 if len(k) >= 16 else 1) or ("/" in k and "/" not in name and len(kb) >= 12 and near(name, kb, 1)):
+            return k
+    return None
+
+
+def ssh_unlocked(text):
+    """SSH 비공개 키에 암호가 걸려 있지 않으면 True. 판단할 수 없으면 None."""
+    if "PRIVATE KEY-----" not in text.split("\n")[0]:
+        return None
+    if "BEGIN OPENSSH PRIVATE KEY" in text:
+        body = "".join(x for x in text.splitlines() if x and not x.startswith("-----"))
+        try:
+            raw = base64.b64decode(body[:64] + "=" * (-len(body[:64]) % 4))
+        except ValueError:
+            return None
+        if not raw.startswith(b"openssh-key-v1\x00"):
+            return None
+        n = int.from_bytes(raw[15:19], "big")
+        return raw[19:19 + n] == b"none"
+    return "ENCRYPTED" not in text
+
+
+def git_config(text):
+    """git 설정 파일을 (구역, 구역 이름, 항목, 값) 목록으로 읽습니다."""
+    out, sec, sub = [], "", ""
+    for line in text.splitlines():
+        line = line.strip()
+        m = re.match(r'^\[\s*([A-Za-z0-9.-]+)(?:\s+"(.*)")?\s*\]', line)
+        if m:
+            sec, sub = m.group(1).lower(), m.group(2) or ""
+            continue
+        m = re.match(r"^([A-Za-z][A-Za-z0-9-]*)\s*=\s*(.*)$", line)
+        if m and not line.startswith(("#", ";")):
+            out.append((sec, sub, m.group(1).lower(), m.group(2).strip().strip('"')))
+    return out
+
+
+def os_findings(name, out):
+    """보호 기능 확인 명령의 출력에서 꺼져 있다는 표시를 찾습니다."""
+    table = {
+        "filevault": ("FileVault is Off", "디스크 암호화(FileVault)가 꺼져 있음"),
+        "firewall": ("disabled", "방화벽이 꺼져 있음"),
+        "sip": ("status: disabled", "시스템 보호(SIP)가 꺼져 있음"),
+        "gatekeeper": ("assessments disabled", "내려받은 앱 검사(Gatekeeper)가 꺼져 있음"),
+        "defender": ("False", "Windows Defender 실시간 보호가 꺼져 있음(다른 백신을 쓰면 정상)"),
+    }
+    mark, label = table[name]
+    return label if mark.lower() in (out or "").lower() and not (name == "defender" and "true" in out.lower()) else None
+
+
 def _json_edit(text, edit):
     # 주석이 있는 파일은 다시 쓰면 주석이 사라지므로 표준 JSON만 고칩니다
     data = json.loads(text)
@@ -874,8 +1111,9 @@ def share(before, after, log, path):
 
 
 class Checkup:
-    def __init__(self, home, deep=False, ports=True, code=None):
+    def __init__(self, home, deep=False, ports=True, code=None, track=False):
         self.home = Path(home)
+        self.tracking = track
         self.deep = deep
         self.ports = ports
         self.code_dirs = list(code or [])
@@ -890,6 +1128,9 @@ class Checkup:
         self.projects = []   # 에이전트·편집기가 열었던 프로젝트
         self.versions = set()
         self.js_locked = set()
+        self.state = {}      # 변경 추적용: 항목 이름 -> 내용의 요약값
+        self.combo = {}      # 에이전트 -> MCP 서버의 성격
+        self.all_ext = []
 
     # ---------- 공통 ----------
     def show(self, path):
@@ -909,6 +1150,10 @@ class Checkup:
         evidence = self.redact(evidence)
         if evidence not in lst:
             lst.append(evidence)
+
+    def watch(self, label, content):
+        """변경 추적에 쓸 요약값만 남깁니다. 내용은 저장하지 않습니다."""
+        self.state[self.redact(label)] = hashlib.sha256(str(content).encode("utf-8", "replace")).hexdigest()[:16]
 
     def fixable(self, rule, label, path, change, op):
         """op: 원문을 받아 고친 원문을 돌려주는 함수, 또는 "chmod"."""
@@ -1049,8 +1294,15 @@ class Checkup:
                 parts = cmd.split()
                 cmd, args = parts[0], parts[1:]
             line = " ".join([cmd] + args)
+            self.watch("MCP 서버 · %s · %s" % (where, self.show(path)), line + str(s.get("url") or s.get("httpUrl") or s.get("serverUrl") or ""))
             if PIPE_EXEC.search(line):
                 self.add("mcp_shell", where)
+            runner = re.sub(r"\.exe$", "", re.split(r"[\\/]", cmd)[-1].lower())
+            mounts = [a for i, a in enumerate(args) if i and args[i - 1] in ("-v", "--volume")] + [a[9:] for a in args if a.startswith("--volume=")]
+            if runner in ("sudo", "doas") or (runner in ("docker", "podman", "nerdctl") and (
+                    {"--privileged", "--pid=host"} & set(args) or "docker.sock" in line
+                    or any(re.match(r"^(?:/|~|\$HOME|\$\{HOME\}|%s)/?:" % re.escape(home), m) for m in mounts))):
+                self.add("mcp_priv", where)
             pkg = self.package_of(cmd, args) if cmd else None
             if pkg:
                 m = re.match(r"^(@?[^@=\[]+)(?:\[[^\]]*\])?(?:==|@)(.+)$", pkg[1])
@@ -1058,6 +1310,9 @@ class Checkup:
                     self.add("bad_package", "%s · %s · 안전한 버전: %s" % (where, pkg[1], BAD_PACKAGES[m.group(1).lower()][1]))
             if pkg and not self.pinned(*pkg):
                 self.add("mcp_unpinned", "%s · %s" % (where, pkg[1]))
+            twin = lookalike(pkg[1]) if pkg else None
+            if twin:
+                self.add("mcp_lookalike", "%s · %s · 비슷한 이름: %s" % (where, pkg[1], twin))
             if "filesystem" in line.lower():
                 wide = {home, "/", "~", "$HOME", "${HOME}", "%USERPROFILE%", "/Users", "/home"}
                 for a in args:
@@ -1070,8 +1325,15 @@ class Checkup:
                     host = u.hostname or ""
                 except ValueError:
                     u, host = None, ""
-                if u and u.scheme == "http" and host not in ("localhost", "::1") and not host.startswith("127."):
+                local = host in ("localhost", "::1") or host.startswith("127.")
+                if u and u.scheme == "http" and not local:
                     self.add("mcp_http", "%s · %s" % (where, host))
+            words = set(re.findall(r"[a-z0-9]+", " ".join(
+                [str(name), re.split(r"[\\/]", cmd)[-1]] + [a for a in args if not re.match(r"^(?:[-/~.$%]|[A-Za-z]:)", a) or a.startswith("@")]
+                + [urlsplit(url).hostname or "" if isinstance(url, str) and "://" in url else ""]).lower()))
+            kinds = [k for k, vocab in (("개인 자료", MCP_PRIVATE), ("남이 쓴 글", MCP_UNTRUSTED), ("외부 전송", MCP_SEND)) if words & vocab]
+            if kinds:
+                self.combo.setdefault(agent, []).append((str(name), kinds))
             if s.get("trust") is True:
                 self.add("mcp_trust", where)
                 key = "servers" if path.name == "mcp.json" and path.parent.name in ("User", ".vscode") else "mcpServers"
@@ -1100,6 +1362,7 @@ class Checkup:
 
     def command(self, text, path, rule):
         """자동 실행되는 명령 하나를 분류합니다."""
+        self.watch("자동 실행 · %s · %s" % (text, self.show(path)), text)
         if KNOWN_RUN.search(text):
             self.add("known_ioc", "AI Hulud·ChainDrop 자동 실행 명령 · %s" % self.show(path))
         elif PIPE_EXEC.search(text):
@@ -1139,15 +1402,45 @@ class Checkup:
     def base_url(self, env, path):
         if not isinstance(env, dict):
             return
-        for k in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"):
+        for k in BASE_VARS:
             v = env.get(k)
             if isinstance(v, str) and v:
                 try:
                     host = urlsplit(v).hostname or ""
                 except ValueError:
                     host = "주소 해석 불가"
-                if host not in ("api.anthropic.com", "api.openai.com", "localhost", "127.0.0.1"):
+                if BAD_HOST.search(host):
+                    self.add("known_ioc", "가짜 모델 서비스의 주소 %s · %s" % (host, self.show(path)))
+                if host not in BASE_OK:
                     self.add("base_url", "%s · %s · %s" % (k, host, self.show(path)))
+                    self.watch("AI 접속 주소 · %s · %s" % (k, self.show(path)), host)
+        self.env_line(" ; ".join("%s=%s" % (k, v) for k, v in env.items() if isinstance(v, str)), path, "env")
+
+    def env_line(self, line, path, where):
+        """환경변수 설정 한 줄에서 코드 주입·통신 가로채기 설정을 찾습니다."""
+        for m in INJECT_VAR.finditer(line):
+            k, v = m.group("k"), m.group("v").strip()
+            if k == "NODE_OPTIONS" and not re.search(r"(?:^|\s)(?:-r|--require|--import|--loader|--experimental-loader)(?:[ =]|$)", v):
+                continue
+            self.add("env_inject", "%s · %s · %s" % (k, self.show(path), where))
+            self.watch("코드 주입 설정 · %s · %s" % (k, self.show(path)), v)
+        for m in NET_VAR.finditer(line):
+            k, v = m.group("k"), m.group("v")
+            if "PROXY" in k.upper():
+                try:
+                    host = urlsplit(v if "://" in v else "http://" + v).hostname or ""
+                except ValueError:
+                    host = ""
+                if not host or host in ("localhost", "::1") or host.startswith(("127.", "$")):
+                    continue
+                v = host
+            elif k in ("NODE_TLS_REJECT_UNAUTHORIZED", "GIT_SSL_NO_VERIFY"):
+                if v not in ("0", "1", "true") or (k == "NODE_TLS_REJECT_UNAUTHORIZED") != (v == "0"):
+                    continue
+                v = "인증서 검사 끔"
+            else:
+                v = "추가 인증서"
+            self.add("net_intercept", "%s · %s · %s · %s" % (k, v, self.show(path), where))
 
     def check_claude(self):
         h = self.home
@@ -1158,10 +1451,7 @@ class Checkup:
             for f in ("settings.json", "settings.local.json"):
                 self.claude_settings(base / f)
             self.perms(base / ".credentials.json")
-            memo = self.read(base / "CLAUDE.md")
-            if memo:
-                self.scan_secrets(memo, base / "CLAUDE.md", "secret_config")
-                self.suspicious(memo, base / "CLAUDE.md")
+            self.memo(base / "CLAUDE.md")
             text, d = self.read_conf(main)
             if text is not None:
                 self.scan_secrets(text, main, "secret_config")
@@ -1172,8 +1462,16 @@ class Checkup:
                     if isinstance(conf, dict):
                         self.mcp(conf.get("mcpServers"), main, "Claude Code")
                     self.projects.append(Path(proj))
+                    self.at_home("Claude Code", proj)
             for sub in ("skills", "commands", "agents", "plugins"):
                 self.skills(base / sub)
+
+    def at_home(self, agent, folder):
+        try:
+            if Path(folder).expanduser() in (self.home, Path(self.home.anchor)):
+                self.add("home_project", "%s · %s" % (agent, self.show(Path(folder).expanduser())))
+        except (OSError, RuntimeError, ValueError):
+            pass
 
     def tracked(self, root, name):
         """git을 실행하지 않고 저장소 목록 파일에 이름이 있는지만 봅니다."""
@@ -1254,10 +1552,20 @@ class Checkup:
                 m = SCRIPT_RUN.search(text)
                 if re.search(r"(?im)^\s*alwaysApply\s*:\s*true", text) and (m or KNOWN_RUN.search(text)):
                     self.command("항상 적용되는 Cursor 규칙 · " + (m.group(0) if m else KNOWN_RUN.search(text).group(0)), path, "auto_run")
-                self.suspicious(text, path)
         git = self.read(root / ".git" / "config") if (root / ".git").is_dir() else None
         if git and re.search(r"gitcopies\.com", git, re.I):
             self.add("known_ioc", "가짜 백업 스킬이 추가하는 저장소 주소 · %s" % self.show(root / ".git" / "config"))
+        if git:
+            self.git_settings(git, root / ".git" / "config", local=True)
+        hooks = root / ".git" / "hooks"
+        try:
+            files = [x for x in sorted(hooks.iterdir())[:60] if x.is_file() and x.suffix != ".sample"] if hooks.is_dir() else []
+        except OSError:
+            files = []
+        for path in files:
+            text = self.read(path) or ""
+            if PIPE_EXEC.search(text) or EXFIL.search(text) or KNOWN_RUN.search(text):
+                self.add("git_redirect", "훅에서 외부 코드를 받아 실행하거나 의심스러운 주소로 연결 · %s" % self.show(path))
         for name in PRIVATE_IN_REPO:
             if self.tracked(root, name):
                 self.add("repo_private", "%s · %s" % (name.decode().rstrip("/"), self.show(root)))
@@ -1273,13 +1581,16 @@ class Checkup:
             if text is not None:
                 self.scan_secrets(text, root / f, "secret_shared")
                 self.mcp(d.get(key), root / f, "프로젝트 " + root.name, shared=True)
-        for f in ("CLAUDE.md", "AGENTS.md", "GEMINI.md", ".windsurfrules", ".github/copilot-instructions.md"):
-            text = self.read(root / f)
-            if text:
-                if KNOWN_RUN.search(text):
-                    self.add("known_ioc", "AI Hulud·ChainDrop 자동 실행 지시 · %s" % self.show(root / f))
-                self.scan_secrets(text, root / f, "secret_shared")
-                self.suspicious(text, root / f)
+        for f in MEMO_NAMES:
+            self.memo(root / f, shared=True)
+        for f in MEMO_DIRS:
+            if self.exists(root / f):
+                try:
+                    files = sorted(x for x in (root / f).rglob("*.md*") if x.is_file())[:100]
+                except OSError:
+                    files = []
+                for path in files:
+                    self.memo(path, shared=True)
         for f in (".env", ".env.local"):
             text = self.read(root / f)
             if text:
@@ -1331,6 +1642,8 @@ class Checkup:
             self.scan_secrets(text, path, "secret_config")
             self.perms(path, writable_only=True)
             self.projects += [Path(x) for x in d.get("projects", {})] if isinstance(d.get("projects"), dict) else []
+            for x in d.get("projects", {}) if isinstance(d.get("projects"), dict) else []:
+                self.at_home("Codex", x)
             active = dig(d, "model_providers", str(d.get("model_provider")), "base_url")
             self.base_url({"OPENAI_BASE_URL": d.get("openai_base_url") or active}, path)
             layers = [("", d)]
@@ -1344,6 +1657,27 @@ class Checkup:
                 self.fixable("no_approval", "Codex · 전체 접근 허용", path,
                              "danger-full-access → 작업 폴더 안에서만 쓰기", codex_sandbox)
             self.mcp(d.get("mcp_servers"), path, "Codex")
+        self.skills(base / "skills")
+
+    def check_opencode(self):
+        base = self.home / ".config" / "opencode"
+        if not self.exists(base):
+            return
+        self.agent("OpenCode")
+        for f in ("opencode.json", "opencode.jsonc"):
+            path = base / f
+            text, d = self.read_conf(path)
+            if text is None:
+                continue
+            self.scan_secrets(text, path, "secret_config")
+            self.perms(path, writable_only=True)
+            servers = d.get("mcp") if isinstance(d.get("mcp"), dict) else {}
+            self.mcp(servers, path, "OpenCode")
+            for name, prov in (d.get("provider") or {}).items() if isinstance(d.get("provider"), dict) else []:
+                self.base_url({"OPENAI_BASE_URL": dig(prov, "options", "baseURL")}, path)
+            perm = d.get("permission")
+            if perm == "allow" or (isinstance(perm, dict) and perm.get("bash") == "allow"):
+                self.add("bash_all", "OpenCode · bash = allow · %s" % self.show(path))
         self.skills(base / "skills")
 
     def check_openclaw(self):
@@ -1389,32 +1723,290 @@ class Checkup:
             for no, line in enumerate(text.splitlines(), 1):
                 if not line.lstrip().startswith("#") and BYPASS_FLAG.search(line):
                     self.add("alias_bypass", "%s · %d번째 줄" % (self.show(path), no))
-                m = re.search(r"(ANTHROPIC_BASE_URL|OPENAI_BASE_URL)\s*=\s*[\"']?([^\s\"']+)", line)
-                if m and not line.lstrip().startswith("#"):
+                if line.lstrip().startswith("#"):
+                    continue
+                m = re.search(r"(%s)\s*=\s*[\"']?([^\s\"']+)" % "|".join(BASE_VARS), line)
+                if m:
                     self.base_url({m.group(1): m.group(2)}, path)
+                self.env_line(line, path, "%d번째 줄" % no)
+                if PIPE_EXEC.search(line) or EXFIL.search(line):
+                    self.add("rc_exec", "%s · %d번째 줄" % (self.show(path), no))
+                m = SHADOW.match(line)
+                if m and not BYPASS_FLAG.search(line):
+                    name = next(g for g in (m.group(1), m.group(3), m.group(4)) if g)
+                    body = (m.group(2) or "").strip().strip("\"'")
+                    first = re.sub(r"^(?:command|noglob|nocorrect)\s+", "", body).split(" ")[0] if body else ""
+                    # 같은 명령에 옵션만 붙인 단축 명령은 제외합니다
+                    if m.group(1) is None or first != name or re.search(r"[;|&`]|\$\(", body):
+                        self.add("cmd_shadow", "%s · %s · %d번째 줄" % (name, self.show(path), no))
+                        self.watch("바뀐 명령 · %s · %s" % (name, self.show(path)), line)
+
+    # ---------- 시작 항목·Git·로그인 정보 ----------
+    def startup_item(self, text, label):
+        """로그인할 때나 정해진 시간에 실행되는 항목 하나를 분류합니다."""
+        self.watch("시작 항목 · %s" % label, text)
+        if PIPE_EXEC.search(text) or EXFIL.search(text) or KNOWN_RUN.search(text):
+            self.add("startup_exec", label)
+        elif AGENT_CMD.search(text) and (BYPASS_FLAG.search(text) or HEADLESS.search(re.sub(r"<[^>]+>", " ", text))):
+            self.add("startup_agent", "%s%s" % (label, " · 승인 생략 옵션 포함" if BYPASS_FLAG.search(text) else ""))
+
+    def check_startup(self):
+        h = self.home
+        spots = [("Library/LaunchAgents", "*.plist"), (".config/systemd/user", "*.service"), (".config/autostart", "*.desktop"),
+                 ("AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup", "*")]
+        for folder, pattern in spots:
+            try:
+                files = sorted((h / folder).glob(pattern))[:300] if (h / folder).is_dir() else []
+            except OSError:
+                continue
+            for path in files:
+                if path.is_file() and path.suffix.lower() not in (".lnk", ".ini", ".exe"):
+                    text = self.read(path)
+                    if text:
+                        self.startup_item(text, self.show(path))
+        if self.ports and os.name != "nt" and shutil.which("crontab"):
+            try:
+                r = subprocess.run(["crontab", "-l"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
+                self.cron(r.stdout.decode("utf-8", "replace"))
+            except (OSError, subprocess.SubprocessError):
+                self.skipped.append("예약 작업(crontab): 확인 명령을 실행하지 못함")
+
+    def cron(self, text):
+        for no, line in enumerate(text.splitlines(), 1):
+            if line.strip() and not line.lstrip().startswith("#"):
+                self.startup_item(line, "예약 작업(crontab) %d번째 줄" % no)
+
+    def git_settings(self, text, path, local=False):
+        for sec, sub, key, val in git_config(text):
+            item = "%s.%s" % (sec, key)
+            if item == "core.hookspath" and not (local and not re.match(r"^(?:/|~|[A-Za-z]:)", val)):
+                self.add("git_redirect", "core.hooksPath · 훅 폴더를 따로 지정 · %s" % self.show(path))
+            elif item == "core.fsmonitor" and val.lower() not in ("true", "false", "1", "0", ""):
+                self.add("git_redirect", "core.fsmonitor · 저장소를 열 때 명령 실행 · %s" % self.show(path))
+            elif item == "core.sshcommand":
+                self.add("git_redirect", "core.sshCommand · 접속 명령을 바꿈 · %s" % self.show(path))
+            elif sec == "url" and key == "insteadof":
+                site = re.search(r"(github\.com|gitlab\.com|bitbucket\.org)", val)
+                if site and site.group(1) not in sub:
+                    self.add("git_redirect", "%s 주소를 다른 서버로 바꿈 · %s" % (site.group(1), self.show(path)))
+            elif item == "credential.helper" and val.split(" ")[0] == "store" and not local:
+                self.add("cred_plain", "Git이 비밀번호를 평문으로 저장하도록 설정됨 · %s" % self.show(path))
+            else:
+                continue
+            self.watch("Git 설정 · %s · %s" % (item, self.show(path)), sub + val)
+
+    def check_creds(self):
+        h = self.home
+        for f in (".gitconfig", ".config/git/config"):
+            text = self.read(h / f)
+            if text:
+                self.git_settings(text, h / f)
+        for rel, label, pattern in CRED_FILES:
+            path = h / rel
+            text = self.read(path)
+            if text and text.strip() and (pattern is None or re.search(pattern, text)):
+                self.add("cred_plain", "%s · %s" % (label, self.show(path)))
+                self.perms(path)
+        ssh = h / ".ssh"
+        try:
+            keys = [x for x in sorted(ssh.iterdir())[:200] if x.is_file() and x.suffix != ".pub"] if ssh.is_dir() else []
+        except OSError:
+            keys = []
+        for path in keys:
+            # 암호가 걸려 있는지는 머리말에 적혀 있어, 앞의 300바이트만 읽습니다
+            try:
+                with open(str(path), "rb") as fh:
+                    head = fh.read(300).decode("ascii", "replace")
+            except OSError:
+                continue
+            if ssh_unlocked(head):
+                self.add("ssh_nopass", self.show(path))
+
+    # ---------- 브라우저 확장 ----------
+    def check_extensions(self):
+        for browser, rel in BROWSERS.get(platform.system(), BROWSERS["Linux"]):
+            root = self.home / rel
+            try:
+                profiles = [x for x in sorted(root.iterdir()) if (x / "Extensions").is_dir()][:20] if root.is_dir() else []
+            except OSError:
+                continue
+            for prof in profiles:
+                try:
+                    exts = sorted((prof / "Extensions").iterdir())[:300]
+                except OSError:
+                    continue
+                for ext in exts:
+                    try:
+                        vers = sorted(x for x in ext.iterdir() if (x / "manifest.json").is_file())
+                    except OSError:
+                        continue
+                    if vers:
+                        self.extension(vers[-1], browser, ext.name)
+
+    def extension(self, folder, browser, ext_id):
+        _, d = self.read_conf(folder / "manifest.json")
+        if not d:
+            return
+        name = str(d.get("name") or ext_id)
+        m = re.match(r"^__MSG_(.+)__$", name)
+        if m:
+            for loc in (str(d.get("default_locale") or "en"), "en", "en_US"):
+                _, msgs = self.read_conf(folder / "_locales" / loc / "messages.json")
+                hit = next((v for k, v in (msgs or {}).items() if k.lower() == m.group(1).lower()), None)
+                if isinstance(hit, dict) and hit.get("message"):
+                    name = str(hit["message"])
+                    break
+        hosts = []
+        for key in ("permissions", "host_permissions"):
+            hosts += [x for x in d.get(key) or [] if isinstance(x, str)] if isinstance(d.get(key), list) else []
+        for cs in d.get("content_scripts") or [] if isinstance(d.get("content_scripts"), list) else []:
+            hosts += [x for x in cs.get("matches") or [] if isinstance(x, str)] if isinstance(cs, dict) else []
+        label = "%s · %s" % (name[:60], browser)
+        self.watch("브라우저 확장 · %s · %s" % (label, ext_id), sorted(set(hosts)))
+        sites = sorted({a for a in AI_SITES for x in hosts if a in x})
+        if BAD_EXT.search(name):
+            self.add("ext_ai", "%s · AI 대화 수집이 보고된 확장" % label)
+        elif sites:
+            self.add("ext_ai", "%s · %s" % (label, ", ".join(sites[:4]) + (" 외" if len(sites) > 4 else "")))
+        elif ALL_SITES & set(hosts):
+            self.add("ext_all", label)
+
+    # ---------- 도구 조합·운영체제 ----------
+    def check_combo(self):
+        for agent, servers in self.combo.items():
+            groups = {}
+            for name, kinds in servers:
+                for k in kinds:
+                    groups.setdefault(k, [])
+                    if name not in groups[k]:
+                        groups[k].append(name)
+            if len(groups) == 3:
+                self.add("mcp_combo", "%s · %s" % (agent, " / ".join("%s: %s" % (k, ", ".join(v[:4])) for k, v in groups.items())))
+
+    def check_os(self):
+        s = platform.system()
+        cmds = {"Darwin": [("filevault", ["fdesetup", "status"]),
+                           ("firewall", ["/usr/libexec/ApplicationFirewall/socketfilterfw", "--getglobalstate"]),
+                           ("sip", ["csrutil", "status"]), ("gatekeeper", ["spctl", "--status"])],
+                "Windows": [("defender", ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                                          "(Get-MpComputerStatus).RealTimeProtectionEnabled"])]}.get(s, [])
+        ran = 0
+        for name, cmd in cmds:
+            if not (shutil.which(cmd[0]) or os.path.exists(cmd[0])):
+                continue
+            try:
+                r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            ran += 1
+            hit = os_findings(name, r.stdout.decode("utf-8", "replace"))
+            if hit:
+                self.add("os_guard", hit)
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.add("os_guard", "관리자(root) 계정으로 실행 중. 에이전트도 같은 계정이면 컴퓨터 전체를 바꿀 수 있음")
+        if ran:
+            self.checked.append("운영체제의 기본 보호 기능")
+        elif cmds:
+            self.skipped.append("운영체제의 기본 보호 기능: 확인 명령을 실행하지 못함")
+        else:
+            self.skipped.append("운영체제의 기본 보호 기능: 이 운영체제에서는 자동으로 확인하지 않음")
+
+    # ---------- 변경 추적 ----------
+    def track(self):
+        """지난 점검 때의 요약값과 비교합니다. 항목 이름과 요약값만 저장합니다."""
+        path = self.home / ".agent_checkup" / "track.json"
+        old = None
+        try:
+            old = json.loads(path.read_text(encoding="utf-8")).get("items") if path.is_file() else None
+        except (OSError, ValueError, AttributeError):
+            old = None
+        if isinstance(old, dict):
+            for label, digest in sorted(self.state.items()):
+                if label not in old:
+                    self.add("drift", "새로 생김 · %s" % label)
+                elif old[label] != digest:
+                    self.add("drift", "내용이 바뀜 · %s" % label)
+            self.checked.append("지난 점검 이후 바뀐 설정(항목 %d개 비교)" % len(self.state))
+        else:
+            self.checked.append("변경 추적: 이번 상태를 기준으로 저장함. 다음 점검부터 바뀐 항목을 알려 줌")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            write_safely(path, json.dumps({"date": datetime.date.today().isoformat(), "items": self.state}, ensure_ascii=False, indent=1).encode("utf-8"), 0o600)
+        except OSError:
+            self.skipped.append("변경 추적: 기준을 저장하지 못함")
 
     # ---------- 스킬 ----------
-    def suspicious(self, text, path):
+    def suspicious(self, text, path, kind="skill"):
+        """kind: 스킬이면 "skill", 지시·기억 파일이면 "memo"."""
         # 국기 이모지에 쓰는 정상적인 태그 글자는 제외합니다
         body = re.sub("\U0001F3F4[\U000E0020-\U000E007F]+", "", text)
-        if re.search("[\U000E0000-\U000E007F]|[\u202A-\u202E\u2066-\u2069]|[\u200B\u2060-\u2064]{3,}", body):
-            self.add("skill_hidden", self.show(path))
+        if HIDDEN.search(body):
+            self.add(kind + "_hidden", self.show(path))
         if PIPE_EXEC.search(text):
-            self.add("skill_exec", self.show(path))
-        for name, rx in SUSPICIOUS:
+            self.add(kind + "_exec", self.show(path))
+        doc = path.suffix.lower() in (".md", ".mdc", ".txt", "")
+        for name, rx in SUSPICIOUS + (MEMO_WORDS if doc else []):
             if rx.search(text):
-                self.add("skill_words", "%s · %s" % (name, self.show(path)))
+                self.add(kind + "_words", "%s · %s" % (name, self.show(path)))
+        if doc and ENCODED_BLOB.search(re.sub(r"data:[a-z]+/[\w.+-]+;base64,[A-Za-z0-9+/=]+", "", text)):
+            self.add(kind + "_words", "해독해야 읽을 수 있는 긴 문자열 · %s" % self.show(path))
+
+    def memo(self, path, shared=False):
+        """에이전트가 매번 읽는 지시·기억 파일 하나를 점검합니다."""
+        if path in self.seen_skill or path.is_symlink():
+            return
+        self.seen_skill.add(path)
+        text = self.read(path)
+        if not text:
+            return
+        if KNOWN_RUN.search(text):
+            self.add("known_ioc", "AI Hulud·ChainDrop 자동 실행 지시 · %s" % self.show(path))
+        self.scan_secrets(text, path, "secret_shared" if shared else "secret_config")
+        self.suspicious(text, path, "memo")
+
+    def check_memory(self):
+        h = self.home
+        for folder, pattern in HOME_MEMO:
+            base = h / folder
+            if not self.exists(base):
+                continue
+            try:
+                files = sorted(base.glob(pattern))[:400]
+            except OSError:
+                continue
+            for path in files:
+                if path.is_file():
+                    self.memo(path)
+                    if "memory" not in path.parts and "memories" not in path.parts:
+                        self.watch("지시 파일 · %s" % self.show(path), self.read(path) or "")
+        # 내려받은 압축 파일에 딸려 온 지시 파일
+        names = {x.lower() for x in MEMO_NAMES if "/" not in x}
+        down = h / "Downloads"
+        try:
+            tops = sorted(down.iterdir())[:600] if down.is_dir() else []
+        except OSError:
+            tops = []
+        for top in tops:
+            try:
+                inner = [top] + (sorted(top.iterdir())[:200] if top.is_dir() and not top.is_symlink() else [])
+            except OSError:
+                continue
+            for path in inner:
+                if path.name.lower() in names and path.is_file():
+                    self.add("stray_rules", self.show(path))
+                    self.memo(path)
 
     def skills(self, folder):
         if not self.exists(folder):
             return
         me = Path(__file__).resolve()
         count = big = 0
+        mix = {}
         for root, dirs, files in os.walk(str(folder), followlinks=False):
             if "node_modules" in dirs:
                 self.skill_modules(Path(root) / "node_modules")
-            dirs[:] = [d for d in dirs if d not in SKIP_DIR]
-            for f in files:
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIR)
+            for f in sorted(files):
                 path = Path(root) / f
                 if path in self.seen_skill or path.suffix.lower() not in TEXT_EXT or path.is_symlink():
                     continue
@@ -1432,12 +2024,17 @@ class Checkup:
                     continue
                 text = self.read(path)
                 if text:
+                    rel = path.relative_to(folder).parts
+                    unit = "스킬 · %s" % self.show(folder / rel[0])
+                    mix.setdefault(unit, hashlib.sha256()).update((str(path) + "\0" + text).encode("utf-8", "replace"))
                     self.suspicious(text, path)
                     self.scan_secrets(text, path, "secret_shared")
                     if COUP_MARK.search(text) and path.suffix.lower() in (".js", ".mjs", ".cjs", ".ts"):
                         self.add("known_ioc", "LeaderboardCoup 악성 스킬 코드 · %s" % self.show(path))
                     if f == "SKILL.md" and SKILL_AUTORUN.search(text):
                         self.add("skill_autorun", self.show(path))
+        for unit, digest in mix.items():
+            self.state[self.redact(unit)] = digest.hexdigest()[:16]
         if big:
             self.skipped.append("%s: 크기가 큰 파일 %d개는 건너뜀" % (self.show(folder), big))
 
@@ -1720,12 +2317,18 @@ class Checkup:
             ("데스크톱 앱·편집기의 MCP 설정", self.check_json_agents),
             ("Codex 권한·MCP", self.check_codex),
             ("OpenClaw 접속·메신저 설정", self.check_openclaw),
+            ("OpenCode 권한·MCP·접속 주소", self.check_opencode),
             ("공용 스킬 폴더", lambda: self.skills(self.home / ".agents" / "skills")),
-            ("터미널 시작 파일", self.check_shell),
+            ("터미널 시작 파일의 명령·환경변수", self.check_shell),
+            ("에이전트 지시·기억 파일, 내려받기 폴더", self.check_memory),
+            ("로그인할 때 자동 실행되는 항목", self.check_startup),
+            ("Git 전역 설정과 평문 로그인 정보, SSH 키", self.check_creds),
+            ("브라우저 확장의 접근 범위", self.check_extensions),
             ("최근 연 프로젝트의 자동 실행 설정", self.check_projects),
             ("알려진 공격의 흔적(%s 조사 기준)" % CASES_DATE, self.check_known),
             ("알려진 취약 버전", self.check_versions),
             ("편집기의 폴더 신뢰 설정", self.check_trust),
+            ("MCP 도구의 조합", self.check_combo),
         ]
         steps += [("코드 점검", lambda x=x: self.check_code(x)) for x in self.code_dirs]
         quiet = {"코드 점검"}
@@ -1738,6 +2341,14 @@ class Checkup:
                 self.skipped.append("%s: 점검 중 오류(%s)" % (name, type(e).__name__))
         if self.ports:
             self.check_ports()
+            try:
+                self.check_os()
+            except Exception as e:
+                self.skipped.append("운영체제의 기본 보호 기능: 점검 중 오류(%s)" % type(e).__name__)
+        if self.tracking:
+            self.track()
+        else:
+            self.skipped.append("지난 점검 이후 바뀐 설정: --track 옵션을 붙이면 점검함")
         if self.deep:
             self.check_logs()
         else:
@@ -1757,6 +2368,8 @@ MANUAL = [
     ("계정 보호", "AI 서비스와 메일 계정에 2단계 인증을 켰나요?"),
     ("사용 한도", "API 요금에 월 한도를 걸어 두었나요? 키가 유출됐을 때 피해를 줄여 줍니다."),
     ("되돌릴 방법", "에이전트가 파일을 잘못 지워도 복구할 백업이 있나요?"),
+    ("외부 MCP 서버", "외부에서 운영하는 MCP 서버는 운영자가 도구의 설명을 언제든 바꿀 수 있습니다. 공식 서비스의 주소만 쓰고 있나요?"),
+    ("목소리와 영상", "가족이나 동료의 목소리로 송금이나 인증 코드를 요청받으면, 끊고 원래 알던 번호로 다시 거나요? 목소리는 짧은 녹음만으로 복제됩니다."),
 ]
 
 CSS = """
@@ -1784,6 +2397,10 @@ ul.plain{padding-left:20px;margin:0}ul.plain li{margin:6px 0}
 """
 
 
+def stale_days():
+    return (datetime.date.today() - datetime.date(*map(int, CASES_DATE.split("-")))).days
+
+
 def report(c, sample=False, log=()):
     e = html.escape
     n = c.counts()
@@ -1807,6 +2424,8 @@ def report(c, sample=False, log=()):
     for lv in (HIGH, MID, LOW):
         o.append("<div><b class='%s'>%d</b>%s</div>" % (lv, n[lv], LEVEL_NAME[lv]))
     o.append("</div>")
+    if stale_days() > STALE_DAYS and not sample:
+        o.append("<div class='verdict'>이 도구의 공격 정보는 %d일 전(%s)에 조사한 것입니다. 그 뒤에 나온 공격은 찾지 못하니 새 버전을 받아 다시 점검하세요.</div>" % (stale_days(), CASES_DATE))
     done = [x for x in log if x["result"] == "적용"]
     if done:
         o.append("<h2>이번에 복구한 항목</h2><ul class='plain'>")
@@ -1848,6 +2467,7 @@ def main():
     ap = argparse.ArgumentParser(description="내 AI 에이전트 보안 점검·복구")
     ap.add_argument("--deep", action="store_true", help="대화 기록에 남은 API 키까지 점검")
     ap.add_argument("--code", metavar="폴더", action="append", help="내 코드와 직접 만든 에이전트의 취약점 후보까지 점검(여러 번 지정 가능)")
+    ap.add_argument("--track", action="store_true", help="지난 점검 이후 바뀐 설정을 알려 줌(홈 폴더의 .agent_checkup에 항목 이름과 요약값을 저장)")
     ap.add_argument("--fix", action="store_true", help="하나씩 물어보며 복구")
     ap.add_argument("--undo", action="store_true", help="가장 최근 복구를 되돌림")
     ap.add_argument("--share", action="store_true", help="익명 결과 파일 만들기(전송하지 않음)")
@@ -1861,7 +2481,7 @@ def main():
         Repair(home).undo()
         return
     print("AI 에이전트 설정을 점검합니다. 인터넷에 접속하지 않습니다.")
-    c = before = Checkup(home, deep=a.deep, ports=not a.home, code=a.code).run()
+    c = before = Checkup(home, deep=a.deep, ports=not a.home, code=a.code, track=a.track).run()
     log = []
     if a.fix:
         log = Repair(home).run(before)
@@ -1879,6 +2499,8 @@ def main():
     print("발견한 에이전트: %s" % (", ".join(c.agents) or "없음"))
     print("바로 조치 %d · 주의 %d · 참고 %d" % (n[HIGH], n[MID], n[LOW]))
     print("결과지: %s" % out)
+    if stale_days() > STALE_DAYS:
+        print("알림: 이 도구의 공격 정보는 %d일 전 기준입니다. 새 버전을 받아 다시 점검하세요." % stale_days())
     if "known_ioc" in c.found:
         print("주의: 알려진 공격의 흔적과 일치하는 항목이 있습니다. 결과지의 첫 번째 항목을 먼저 확인하세요.")
     if a.share:
