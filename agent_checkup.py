@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""내 AI 에이전트 보안 점검·복구 (agent_checkup) v0.4
+"""내 AI 에이전트 보안 점검·복구 (agent_checkup) v0.4.1
 
 이 컴퓨터에 설치된 AI 에이전트(Claude Code, Claude 데스크톱, Codex, Cursor,
 Windsurf, VS Code, Gemini CLI, OpenClaw)의 설정을 읽고 한국어 결과지를 만듭니다.
@@ -42,7 +42,7 @@ import webbrowser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-VERSION = "0.4"
+VERSION = "0.4.1"
 CASES_DATE = "2026-12-28"  # 알려진 공격 정보를 마지막으로 조사한 날
 MAX_FILE = 3 * 1024 * 1024
 MAX_SKILL_FILES = 4000
@@ -494,6 +494,8 @@ def dig(obj, *keys):
 CODE_RULES = {"code_secret", "env_tracked", "env_ignore", "agent_exec", "agent_flag", "ci_inject", "ci_agent",
               "code_exec", "code_sql", "code_unsafe", "mcp_open", "dep_unpinned"}
 CODE_SKIP = SKIP_DIR | {"dist", "build", "target", "vendor", "site-packages", "coverage", "Pods"}
+TEST_DIRS = {"test", "tests", "__tests__", "testing", "testdata", "fixtures", "spec", "e2e"}
+TEST_FILE = re.compile(r"(?i)^(?:test_.*\.py|.*_test\.py|conftest\.py|.*\.(?:test|spec)\.[cm]?[jt]sx?)$")
 MAX_CODE_FILES = 6000
 MAX_CODE_SIZE = 1024 * 1024
 SECRET_EXT = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".rb", ".java", ".kt", ".php", ".rs",
@@ -887,6 +889,7 @@ class Checkup:
         self.fixes = []      # 자동 복구 후보
         self.projects = []   # 에이전트·편집기가 열었던 프로젝트
         self.versions = set()
+        self.js_locked = set()
 
     # ---------- 공통 ----------
     def show(self, path):
@@ -1179,6 +1182,28 @@ class Checkup:
             return idx.is_file() and idx.stat().st_size < 50 * 1024 * 1024 and name in idx.read_bytes()
         except OSError:
             return False
+
+    def tracked_env(self, root):
+        """저장소에 포함된 .env 파일의 경로를 목록 파일에서 찾습니다. 시험용 폴더의 것은 뺍니다."""
+        try:
+            idx = root / ".git" / "index"
+            data = idx.read_bytes() if idx.is_file() and idx.stat().st_size < 50 * 1024 * 1024 else b""
+        except OSError:
+            return []
+        out = []
+        for m in re.finditer(rb"\.env\x00", data):
+            end = m.start() + 4
+            # 항목마다 경로 앞 2바이트에 경로 길이가 적혀 있어, 길이가 맞는 시작점을 찾습니다
+            for n in range(4, min(end - 1, 1024)):
+                if int.from_bytes(data[end - n - 2:end - n], "big") & 0xFFF != n:
+                    continue
+                raw = data[end - n:end]
+                if (n == 4 or raw[-5:-4] == b"/") and not re.search(rb"[\x00-\x1f]", raw):
+                    name = raw.decode("utf-8", "replace")
+                    if not TEST_DIRS & set(name.split("/")[:-1]):
+                        out.append(name)
+                    break
+        return sorted(set(out))
 
     def editor_projects(self):
         """VS Code와 Cursor가 최근에 연 폴더 목록을 읽습니다."""
@@ -1517,6 +1542,8 @@ class Checkup:
 
     def code_deps(self, folder, files):
         """한 폴더의 의존 목록을 봅니다."""
+        if any(x in files for x in LOCKS_JS):
+            self.js_locked.add(folder)
         for f in files:
             if not (f in LOCKS_PY + LOCKS_JS or f in ("package.json", "pyproject.toml", "Pipfile") or re.match(r"requirements.*\.txt$", f)):
                 continue
@@ -1536,7 +1563,9 @@ class Checkup:
                         self.add("agent_flag", "안전장치를 끄는 옵션으로 에이전트 실행 · scripts.%s · %s" % (k, self.show(folder / f)))
                     if k in ("preinstall", "install", "postinstall", "prepare") and PIPE_EXEC.search(str(v)):
                         self.add("mcp_shell", "설치할 때 실행되는 scripts.%s · %s" % (k, self.show(folder / f)))
-                if (d.get("dependencies") or d.get("devDependencies")) and not any(x in files for x in LOCKS_JS):
+                # 워크스페이스는 잠금 파일이 상위 폴더에 하나만 있습니다
+                if (d.get("dependencies") or d.get("devDependencies")) and not any(
+                        folder == l or l in folder.parents for l in self.js_locked):
                     self.add("dep_unpinned", "잠금 파일 없음 · %s" % self.show(folder / f))
             elif f.startswith("requirements") and not any(x in files for x in LOCKS_PY):
                 loose = [x for x in text.splitlines() if x.strip() and not x.lstrip().startswith(("#", "-"))
@@ -1550,7 +1579,7 @@ class Checkup:
             self.skipped.append("코드 점검: %s 폴더를 찾지 못함" % self.show(root))
             return
         self.check_project(root)
-        count = failed = big = 0
+        count = failed = big = tests = 0
         full = False
         for cur, dirs, files in os.walk(str(root), followlinks=False):
             dirs[:] = sorted(d for d in dirs if d not in CODE_SKIP and (not d.startswith(".") or d == ".github"))
@@ -1580,7 +1609,10 @@ class Checkup:
                         self.scan_secrets(text, path, "secret_env")
                     continue
                 self.scan_secrets(text, path, "code_secret")
-                if ext == ".py":
+                if (ext == ".py" or ext in JS_EXT) and (
+                        TEST_DIRS & set(path.relative_to(root).parts[:-1]) or TEST_FILE.match(f)):
+                    tests += 1  # 시험 코드는 배포되지 않고 일부러 위험한 값을 쓰는 일이 많습니다
+                elif ext == ".py":
                     found = py_findings(text)
                     if found is None:
                         failed += 1
@@ -1596,8 +1628,11 @@ class Checkup:
             if full:
                 break
         if (root / ".git").exists():
-            if self.tracked(root, b".env\x00"):
-                self.add("env_tracked", self.show(root))
+            envs = self.tracked_env(root)
+            for name in envs:
+                self.add("env_tracked", self.show(root / name))
+            if envs:
+                pass
             elif (root / ".env").is_file():
                 ignore = self.read(root / ".gitignore") or ""
                 if not re.search(r"(?m)^\s*/?\*{0,2}/?\*?\.env(?:\*|\.\*)?\s*$", ignore):
@@ -1607,6 +1642,8 @@ class Checkup:
             self.skipped.append("코드 %s: 파일이 많아 앞의 %d개만 점검함" % (self.show(root), MAX_CODE_FILES))
         if big:
             self.skipped.append("코드 %s: 크기가 큰 파일 %d개는 건너뜀" % (self.show(root), big))
+        if tests:
+            self.skipped.append("코드 %s: 시험 코드 %d개 파일은 키 노출만 점검함" % (self.show(root), tests))
         if failed:
             self.skipped.append("코드 %s: 해석하지 못한 파이썬 파일 %d개는 키 노출만 점검함" % (self.show(root), failed))
         self.skipped.append("의존 패키지의 알려진 취약점: 인터넷 조회가 필요해 점검하지 않음. npm audit이나 pip-audit을 직접 실행")
