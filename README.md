@@ -8,7 +8,7 @@
 
 [예시 결과지](docs/sample_report.html)는 내려받아 브라우저로 열어 볼 수 있습니다.
 
-> 초기 버전(v0.5.1)입니다. 정상 설정이 걸리거나 위험을 놓칠 수 있으며, 백신이나 전문가 점검을 대신하지 않습니다.
+> 초기 버전(v0.6)입니다. 정상 설정이 걸리거나 위험을 놓칠 수 있으며, 백신이나 전문가 점검을 대신하지 않습니다.
 
 ## 안전 원칙
 
@@ -27,6 +27,7 @@ Python 3.8 이상이 필요합니다. 이 페이지의 **Code → Download ZIP**
 | 점검 | `python3 agent_checkup.py` | `py agent_checkup.py` |
 | 내 코드와 직접 만든 에이전트까지 점검 | `python3 agent_checkup.py --code 폴더` | `py agent_checkup.py --code 폴더` |
 | 지난 점검 이후 바뀐 설정 확인 | `python3 agent_checkup.py --track` | `py agent_checkup.py --track` |
+| AI가 읽을 요약으로 출력 | `python3 agent_checkup.py --ai` | `py agent_checkup.py --ai` |
 | 대화 기록에 남은 키까지 점검 | `python3 agent_checkup.py --deep` | `py agent_checkup.py --deep` |
 | 하나씩 물어보며 복구 | `python3 agent_checkup.py --fix` | `py agent_checkup.py --fix` |
 | 최근 복구 되돌리기 | `python3 agent_checkup.py --undo` | `py agent_checkup.py --undo` |
@@ -40,7 +41,15 @@ Claude Code나 Codex처럼 터미널을 쓸 수 있는 AI에게 이렇게 부탁
 
 > https://github.com/usstock561-alt/agent-Cybersecurity 를 내려받아서 AGENTS.md를 읽고, 그 순서대로 내 컴퓨터를 점검해 줘.
 
-AI는 점검과 설명만 맡고, 복구(`--fix`)는 직접 실행하세요. 안내 파일은 AI에게 주는 규칙일 뿐, AI가 어기는 것까지 막지는 못합니다. AI가 결과지를 읽으면 폴더와 프로젝트 이름이 그 AI 서비스로 전달됩니다.
+AI가 실행하면 도구가 이를 알아채고 평소와 다르게 동작합니다.
+
+- **AI용 요약:** 화면에는 AI가 읽을 요약만 나옵니다. 스킬이나 설정 파일에서 가져온 명령과 문장은 빼고, 짧은 이름과 경로만 담습니다. 길거나 문장처럼 보이는 이름은 "(이름 가림)"으로 바꿉니다. 악성 파일이 이름이나 명령에 지시를 심어 두어도 AI에게 전달되지 않게 하려는 것입니다.
+- **사람용 결과지:** 전체 내용이 담긴 HTML 결과지는 그대로 만들어집니다. AI가 아니라 본인이 브라우저로 열어 보세요.
+- **복구는 사람만:** `--fix`, `--undo`, `--share`는 AI가 실행하면 거절합니다. 터미널에서 직접 실행하세요.
+
+직접 실행할 때 같은 요약을 보려면 `--ai`를 붙이면 됩니다.
+
+한계도 있습니다. Claude Code, Codex, Gemini CLI, Cursor, OpenCode 등 알려진 에이전트가 남기는 표시로 알아채므로, 표시를 남기지 않는 에이전트는 알아채지 못합니다. 그때는 키보드 입력이 아니라는 점으로 복구만 막습니다. AI가 마음먹고 우회하거나 결과지 파일을 직접 여는 것까지 막지는 못합니다. 요약에 남는 폴더와 프로젝트 이름은 그 AI 서비스로 전달됩니다.
 
 ## 점검 대상
 
