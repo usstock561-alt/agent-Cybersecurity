@@ -400,7 +400,7 @@ c3 = ac.Checkup(tk, ports=False, track=True).run()
 track_file = (tk / ".agent_checkup/track.json").read_text(encoding="utf-8")
 check("변경 추적: 처음과 그대로일 때는 조용하고, 새 항목과 바뀐 내용을 알림",
       "drift" not in c1.found and len(c2.found.get("drift", [])) == 2 and all("새로 생김" in x for x in c2.found["drift"])
-      and c3.found.get("drift") == ["내용이 바뀜 · 스킬 · ~/.claude/skills/late"], (c1.found, c2.found.get("drift"), c3.found.get("drift")))
+      and [x.replace("\\", "/") for x in c3.found.get("drift", [])] == ["내용이 바뀜 · 스킬 · ~/.claude/skills/late"], (c1.found, c2.found.get("drift"), c3.found.get("drift")))
 check("추적 파일에는 이름과 요약값만 있고 본인만 읽을 수 있음", "/opt/new.js" not in track_file and "새 스킬" not in track_file
       and (WIN or (tk / ".agent_checkup/track.json").stat().st_mode & 0o077 == 0))
 keep, ac.CASES_DATE = ac.CASES_DATE, "2026-01-01"
