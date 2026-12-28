@@ -151,6 +151,11 @@ w(d / ".claude/settings.json", '{\n // 주석\n "enableAllProjectMcpServers": tr
 r4 = cli("--fix", inp="y\n" * 20)
 check("주석 있는 파일은 건드리지 않고 안내", "// 주석" in (d / ".claude/settings.json").read_text(encoding="utf-8") and "직접 고쳐" in r4.stdout, r4.stderr)
 
+sys.path.insert(0, str(HERE / "tools"))
+import build_checklist as bc
+check("체크리스트가 점검 규칙과 일치함", (HERE / "docs" / "CHECKLIST.md").read_text(encoding="utf-8") == bc.build(), "tools/build_checklist.py를 다시 실행하세요")
+check("자동 복구 표시가 실제와 일치함", {f["rule"] for f in c.fixes} | {"perm_write", "perm_read"} == bc.AUTO_FIX)
+
 for rule, ev in c.found.items():
     print(" ", rule, ev)
 shutil.rmtree(str(tmp))
