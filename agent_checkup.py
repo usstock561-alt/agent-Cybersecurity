@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""내 AI 에이전트 보안 점검·복구 (agent_checkup) v0.3
+"""내 AI 에이전트 보안 점검·복구 (agent_checkup) v0.4
 
 이 컴퓨터에 설치된 AI 에이전트(Claude Code, Claude 데스크톱, Codex, Cursor,
 Windsurf, VS Code, Gemini CLI, OpenClaw)의 설정을 읽고 한국어 결과지를 만듭니다.
@@ -16,6 +16,7 @@ Windsurf, VS Code, Gemini CLI, OpenClaw)의 설정을 읽고 한국어 결과지
 사용법
   python3 agent_checkup.py            기본 점검
   python3 agent_checkup.py --deep     대화 기록에 남은 API 키까지 점검
+  python3 agent_checkup.py --code 폴더  내 코드와 직접 만든 에이전트의 취약점 후보까지 점검
   python3 agent_checkup.py --fix      점검한 뒤 하나씩 물어보며 복구
   python3 agent_checkup.py --undo     가장 최근 복구를 되돌림
   python3 agent_checkup.py --share    보내도 되는 익명 결과 파일을 만듦(전송은 직접)
@@ -24,6 +25,7 @@ Windsurf, VS Code, Gemini CLI, OpenClaw)의 설정을 읽고 한국어 결과지
 Python 3.8 이상이면 됩니다. 추가로 설치할 것은 없습니다.
 """
 import argparse
+import ast
 import datetime
 import hashlib
 import html
@@ -35,11 +37,12 @@ import shutil
 import stat
 import subprocess
 import sys
+import warnings
 import webbrowser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-VERSION = "0.3"
+VERSION = "0.4"
 CASES_DATE = "2026-12-28"  # 알려진 공격 정보를 마지막으로 조사한 날
 MAX_FILE = 3 * 1024 * 1024
 MAX_SKILL_FILES = 4000
@@ -49,6 +52,54 @@ LEVEL_NAME = {HIGH: "바로 조치", MID: "주의", LOW: "참고"}
 
 # 규칙: 등급, 제목, 왜 위험한가, 어떻게 고치나
 RULES = {
+    "code_secret": (
+        HIGH, "코드에 API 키가 그대로 적혀 있습니다",
+        "코드를 공유하거나 GitHub에 올리면 키가 함께 공개됩니다. 나중에 지워도 과거 기록에서 찾아낼 수 있습니다.",
+        "발급처에서 키를 폐기하고 새로 받으세요. 새 키는 환경변수나 .env 파일에 두고, 코드에서는 이름으로만 불러오세요."),
+    "env_tracked": (
+        HIGH, "비밀 값 파일(.env)이 Git 저장소에 포함되어 있습니다",
+        "저장소를 올리면 그 안의 키가 함께 올라갑니다. 나중에 지워도 과거 기록에 남습니다.",
+        ".gitignore에 .env를 추가하고 git rm --cached .env로 저장소에서 빼세요. 이미 올렸다면 안에 있던 키를 모두 폐기하세요."),
+    "agent_exec": (
+        HIGH, "AI의 출력이 그대로 실행될 수 있는 코드가 있습니다",
+        "AI 모델을 쓰는 코드에서 변수로 만든 명령이나 코드를 실행합니다. 모델이 읽은 웹페이지나 문서에 악성 지시가 있으면, 그 내용이 컴퓨터에서 실행될 수 있습니다.",
+        "모델의 출력을 eval, exec, 셸 명령에 넣지 마세요. 꼭 실행해야 한다면 허용할 명령을 목록으로 정하고, 격리된 환경에서 사람이 확인한 뒤 실행하세요."),
+    "ci_inject": (
+        HIGH, "GitHub 자동화에서 외부인이 쓴 글이나 코드가 그대로 실행될 수 있습니다",
+        "이슈 제목, 댓글, 브랜치 이름을 명령에 바로 넣거나, 외부인이 보낸 코드를 저장소 권한으로 실행합니다. 저장소의 비밀 값이 유출될 수 있습니다.",
+        "외부 입력은 env 항목으로 받아 \"$변수\" 형태로 쓰세요. pull_request_target에서는 외부인의 코드를 체크아웃하지 마세요."),
+    "agent_flag": (
+        MID, "안전장치를 끄고 에이전트를 실행하는 코드가 있습니다",
+        "승인 생략 옵션이나 모델이 코드를 직접 실행하는 도구를 쓰고 있습니다. 컨테이너처럼 격리된 환경이라면 의도한 설정일 수 있습니다.",
+        "격리된 환경에서만 실행되는지 확인하세요. 내 컴퓨터에서 바로 실행된다면 옵션을 빼고, 필요한 도구만 허용하세요."),
+    "ci_agent": (
+        MID, "누구나 쓸 수 있는 글이 AI 에이전트의 지시가 되는 자동화가 있습니다",
+        "이슈나 댓글로 실행되는 AI 에이전트는 글에 숨긴 지시를 따를 수 있습니다.",
+        "실행할 수 있는 사람을 저장소 관리자와 협업자로 제한하고, 에이전트에게 주는 토큰 권한과 도구를 최소로 줄이세요."),
+    "code_exec": (
+        MID, "변수로 만든 명령이나 코드를 실행하는 부분이 있습니다",
+        "외부에서 들어온 값이 이 변수에 닿으면 원하지 않는 명령이 실행될 수 있습니다. 값이 코드 안에서만 만들어진다면 문제가 없습니다.",
+        "명령은 문자열 대신 목록으로 넘기고 shell=True를 빼세요. eval과 exec는 다른 방법으로 바꾸세요."),
+    "code_sql": (
+        MID, "문자열을 이어 붙여 만든 SQL 문이 있습니다",
+        "입력값에 SQL 문이 섞이면 자료가 유출되거나 지워질 수 있습니다.",
+        "값은 물음표(?)나 %s 같은 자리 표시자로 따로 넘기세요."),
+    "code_unsafe": (
+        MID, "안전하지 않은 방식으로 자료를 읽거나 통신하는 부분이 있습니다",
+        "신뢰할 수 없는 파일을 pickle이나 yaml.load로 읽으면 코드가 실행될 수 있고, 인증서 검증을 끄면 통신 내용이 노출될 수 있습니다. 디버그 모드인 서버를 외부에 열면 남이 코드를 실행할 수 있습니다.",
+        "yaml.safe_load와 JSON을 쓰고, verify=False와 debug=True는 배포 전에 지우세요."),
+    "mcp_open": (
+        MID, "직접 만든 에이전트 서버가 모든 기기의 접속을 받습니다",
+        "0.0.0.0으로 열면 같은 네트워크의 다른 기기도 접속할 수 있습니다. 인증이 없으면 누구나 도구를 호출할 수 있습니다.",
+        "혼자 쓴다면 127.0.0.1로 바꾸세요. 외부에 열어야 한다면 인증을 붙이세요."),
+    "env_ignore": (
+        MID, "비밀 값 파일(.env)이 Git 제외 목록에 없습니다",
+        "실수로 git add를 하면 키가 저장소에 들어갑니다.",
+        "프로젝트의 .gitignore에 .env를 추가하세요. 전역 제외 목록에 이미 넣었다면 그대로 두어도 됩니다."),
+    "dep_unpinned": (
+        LOW, "의존 패키지 버전이 고정되어 있지 않습니다",
+        "설치할 때마다 새 버전을 받아올 수 있어, 악성 버전이 배포된 시간에 설치하면 그대로 들어옵니다.",
+        "잠금 파일(package-lock.json, uv.lock 등)을 만들어 저장소에 함께 올리세요."),
     "known_ioc": (
         HIGH, "알려진 공격의 흔적과 일치하는 항목이 있습니다",
         "2026년에 실제로 발생한 공격에서 쓰인 파일이나 설정과 같습니다. 이미 실행됐다면 로그인 정보가 유출됐을 수 있습니다.",
@@ -439,6 +490,208 @@ def dig(obj, *keys):
     return obj
 
 
+# ---------- 코드 점검(--code): 위험한 패턴의 후보를 찾습니다 ----------
+CODE_RULES = {"code_secret", "env_tracked", "env_ignore", "agent_exec", "agent_flag", "ci_inject", "ci_agent",
+              "code_exec", "code_sql", "code_unsafe", "mcp_open", "dep_unpinned"}
+CODE_SKIP = SKIP_DIR | {"dist", "build", "target", "vendor", "site-packages", "coverage", "Pods"}
+MAX_CODE_FILES = 6000
+MAX_CODE_SIZE = 1024 * 1024
+SECRET_EXT = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".rb", ".java", ".kt", ".php", ".rs",
+              ".swift", ".cs", ".sh", ".bash", ".zsh", ".yml", ".yaml", ".json", ".toml", ".ini", ".cfg", ".conf",
+              ".tf", ".tfvars", ".ipynb", ".md", ".txt", ".html", ".vue", ".svelte", ".sql", ".properties", ".xml"}
+JS_EXT = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte"}
+SHELL_NAMES = {"dockerfile", "makefile", "justfile", "procfile"}
+LOCKS_PY = ("uv.lock", "poetry.lock", "Pipfile.lock", "pdm.lock")
+LOCKS_JS = ("package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb", "npm-shrinkwrap.json")
+LLM_PY = ("anthropic", "openai", "langchain", "langchain_core", "langchain_community", "langchain_openai",
+          "langchain_anthropic", "langgraph", "litellm", "llama_index", "ollama", "mistralai", "cohere", "groq",
+          "claude_agent_sdk", "claude_code_sdk", "autogen", "crewai", "smolagents", "pydantic_ai",
+          "google.generativeai", "google.genai", "mcp", "fastmcp", "agents")
+LLM_JS = re.compile(r"""(?:from|require\()\s*['"](?:@anthropic-ai/|openai['"/]|@openai/|@langchain/|langchain['"/]|ai['"]|@ai-sdk/|@modelcontextprotocol/|@google/genai|@google/generative-ai|ollama['"])""")
+SQL_WORD = re.compile(r"\b(?:SELECT|INSERT INTO|UPDATE|DELETE FROM|DROP TABLE|WHERE)\b", re.I)
+RUN_FLAG = re.compile(BYPASS_FLAG.pattern + r"|danger-full-access")
+JS_RULES = [
+    ("exec", "변수가 들어간 eval 호출", re.compile(r"(?<![\w$.])eval\s*\(\s*[A-Za-z_$`]")),
+    ("exec", "문자열로 함수를 만드는 new Function", re.compile(r"\bnew\s+Function\s*\(")),
+    ("code_sql", "변수를 끼워 넣은 SQL 문", re.compile(r"\.(?:query|execute|raw)\s*\(\s*`[^`\n]*\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^`\n]*\$\{", re.I)),
+    ("code_unsafe", "인증서 검증을 끈 설정", re.compile(r"rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"]?0")),
+    ("agent_flag", "승인 절차를 끄는 설정", re.compile(r"permissionMode\s*:\s*['\"]bypassPermissions|allowDangerouslySkipPermissions\s*:\s*true")),
+    ("agent_flag", "브라우저에 API 키가 노출되는 설정(dangerouslyAllowBrowser)", re.compile(r"dangerouslyAllowBrowser\s*:\s*true")),
+]
+JS_SHELL = re.compile(r"(?:(?<![\w$.])|child_process\.|cp\.)(?:exec|execSync)\s*\(\s*(?:`[^`\n]*\$\{|[A-Za-z_$])")
+JS_OPEN = re.compile(r"(?:host|hostname)\s*:\s*['\"]0\.0\.0\.0['\"]|\.listen\([^)\n]*['\"]0\.0\.0\.0['\"]")
+CI_UNTRUSTED = re.compile(r"\b(pull_request_target|issue_comment|discussion_comment)\b|^\s{2,}(issues|discussion)\s*:|^\s*[\"']?on[\"']?\s*:\s*\[?[^\n]*\b(issues|discussion)\b", re.M)
+CI_AGENT = re.compile(r"anthropics/claude-code-(?:base-)?action|openai/codex-action|run-gemini-cli|\bclaude\s+(?:-p|--print)\b|\bcodex\s+exec\b|\bgemini\s+(?:-p|--prompt|--yolo)\b|cursor-agent", re.I)
+CI_EXPR = re.compile(r"\$\{\{\s*(?:github\.event\.(?:issue|pull_request|comment|review|review_comment|discussion|head_commit|workflow_run)\b[^}]*\.(?:title|body|message|name|email|ref|label|head_branch)|github\.head_ref)\s*\}\}")
+CI_HEAD = re.compile(r"ref\s*:\s*[\"']?(?:refs/pull/)?\$\{\{\s*github\.(?:event\.pull_request\.head\.(?:sha|ref)|head_ref|event\.(?:number|pull_request\.number))")
+
+
+def dotted(node):
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    parts.append(node.id if isinstance(node, ast.Name) else "")
+    return ".".join(reversed(parts))
+
+
+def sql_built(x):
+    """문자열을 이어 붙이거나 값을 끼워 넣어 만든 SQL인지 봅니다."""
+    if isinstance(x, ast.JoinedStr):
+        lit = "".join(v.value for v in x.values if isinstance(v, ast.Constant) and isinstance(v.value, str))
+        return any(isinstance(v, ast.FormattedValue) for v in x.values) and bool(SQL_WORD.search(lit))
+    if isinstance(x, ast.BinOp) and isinstance(x.op, (ast.Mod, ast.Add)):
+        leaves = [c for c in ast.walk(x) if isinstance(c, (ast.Constant, ast.Name, ast.Attribute, ast.Call, ast.Subscript))]
+        lit = " ".join(c.value for c in leaves if isinstance(c, ast.Constant) and isinstance(c.value, str))
+        return bool(SQL_WORD.search(lit)) and any(not isinstance(c, ast.Constant) for c in leaves)
+    if (isinstance(x, ast.Call) and isinstance(x.func, ast.Attribute) and x.func.attr == "format"
+            and isinstance(x.func.value, ast.Constant) and isinstance(x.func.value.value, str)):
+        return bool(SQL_WORD.search(x.func.value.value))
+    return False
+
+
+def py_findings(text):
+    """파이썬 코드에서 (규칙, 설명, 줄)을 찾습니다. 해석하지 못하면 None."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    alias, mods, calls = {}, set(), []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                mods.add(a.name)
+                alias[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+        elif isinstance(n, ast.ImportFrom) and n.module:
+            mods.add(n.module)
+            for a in n.names:
+                alias[a.asname or a.name] = n.module + "." + a.name
+        elif isinstance(n, ast.Call):
+            calls.append(n)
+    llm = any(m == p or m.startswith(p + ".") for m in mods for p in LLM_PY)
+    out = []
+
+    def kw(call, name):
+        for k in call.keywords:
+            if k.arg == name:
+                return k.value
+        return None
+
+    def true(x):
+        return isinstance(x, ast.Constant) and x.value is True
+
+    for n in calls:
+        name = dotted(n.func)
+        head, _, rest = name.partition(".")
+        full = alias.get(head, head) + ("." + rest if rest else "") if head else name
+        last = name.rsplit(".", 1)[-1]
+        a0 = n.args[0] if n.args else None
+        dyn = a0 is not None and not isinstance(a0, ast.Constant)
+        sink = None
+        if full in ("eval", "exec") and dyn:
+            sink = full
+        elif full in ("os.system", "os.popen", "subprocess.getoutput", "subprocess.getstatusoutput",
+                      "asyncio.create_subprocess_shell") and dyn:
+            sink = full
+        elif full.startswith("subprocess.") and last in ("run", "call", "check_call", "check_output", "Popen") \
+                and true(kw(n, "shell")) and dyn:
+            sink = full + "(shell=True)"
+        if sink:
+            out.append(("agent_exec" if llm else "code_exec", "변수가 들어간 %s 호출" % sink, n.lineno))
+        if last in ("execute", "executemany", "executescript", "raw", "read_sql", "read_sql_query", "text") \
+                and a0 is not None and sql_built(a0):
+            out.append(("code_sql", "값을 끼워 넣은 SQL 문", n.lineno))
+        if full in ("pickle.load", "pickle.loads", "cPickle.load", "cPickle.loads", "dill.load", "dill.loads",
+                    "marshal.loads", "yaml.unsafe_load", "yaml.full_load"):
+            out.append(("code_unsafe", "읽는 자료에 따라 코드가 실행될 수 있는 %s" % full, n.lineno))
+        elif full == "yaml.load":
+            loader = kw(n, "Loader") or (n.args[1] if len(n.args) > 1 else None)
+            if loader is None or "Safe" not in dotted(loader):
+                out.append(("code_unsafe", "안전 옵션 없는 yaml.load", n.lineno))
+        elif full == "ssl._create_unverified_context":
+            out.append(("code_unsafe", "인증서 검증을 끈 연결", n.lineno))
+        if last == "run" and true(kw(n, "debug")):
+            out.append(("code_unsafe", "디버그 모드로 서버 실행(debug=True)", n.lineno))
+        if last in ("PythonREPLTool", "PythonAstREPLTool", "ShellTool", "BashProcess", "LocalCommandLineCodeExecutor"):
+            out.append(("agent_flag", "모델이 코드를 직접 실행하는 도구 %s" % last, n.lineno))
+        for k in n.keywords:
+            v = k.value
+            if k.arg == "verify" and isinstance(v, ast.Constant) and v.value is False:
+                out.append(("code_unsafe", "인증서 검증을 끈 호출(verify=False)", n.lineno))
+            elif k.arg in ("allow_dangerous_code", "allow_dangerous_deserialization", "allow_dangerous_requests",
+                           "dangerously_skip_permissions") and true(v):
+                out.append(("agent_flag", "%s=True" % k.arg, n.lineno))
+            elif k.arg == "permission_mode" and isinstance(v, ast.Constant) and v.value == "bypassPermissions":
+                out.append(("agent_flag", "승인 절차를 끄는 설정(bypassPermissions)", n.lineno))
+            elif k.arg == "host" and isinstance(v, ast.Constant) and v.value in ("0.0.0.0", "::") and llm:
+                out.append(("mcp_open", "모든 주소에서 접속을 받는 서버", n.lineno))
+        if full.startswith("subprocess.") or full in ("os.system", "os.popen"):
+            words = " ".join(c.value for c in ast.walk(n) if isinstance(c, ast.Constant) and isinstance(c.value, str))
+            if RUN_FLAG.search(words):
+                out.append(("agent_flag", "안전장치를 끄는 옵션으로 에이전트 실행", n.lineno))
+    return out
+
+
+def js_findings(text):
+    llm = bool(LLM_JS.search(text))
+    shell = "child_process" in text
+    out = []
+    for no, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith(("//", "*", "/*")) or len(line) > 2000:
+            continue
+        for rule, desc, rx in JS_RULES:
+            if rx.search(line):
+                out.append((("agent_exec" if llm else "code_exec") if rule == "exec" else rule, desc, no))
+        if shell and JS_SHELL.search(line):
+            out.append(("agent_exec" if llm else "code_exec", "변수가 들어간 셸 명령 실행", no))
+        if llm and JS_OPEN.search(line):
+            out.append(("mcp_open", "모든 주소에서 접속을 받는 서버", no))
+    return out
+
+
+def workflow_findings(text):
+    """GitHub Actions 파일에서 (규칙, 설명, 줄)을 찾습니다."""
+    out, block = [], None
+    for no, line in enumerate(text.splitlines(), 1):
+        indent = len(line) - len(line.lstrip())
+        m = re.match(r"^\s*(?:-\s*)?run\s*:\s*(.*)$", line)
+        if m:
+            body = m.group(1).strip()
+            block = indent if body[:1] in ("|", ">") else None
+            if block is None and CI_EXPR.search(body):
+                out.append(("ci_inject", "외부인이 쓴 글을 명령에 바로 넣음", no))
+        elif block is not None:
+            if line.strip() and indent <= block:
+                block = None
+            elif CI_EXPR.search(line):
+                out.append(("ci_inject", "외부인이 쓴 글을 명령에 바로 넣음", no))
+        if "pull_request_target" in text and CI_HEAD.search(line):
+            out.append(("ci_inject", "외부인이 보낸 코드를 저장소 권한으로 받아 옴", no))
+    trigger = CI_UNTRUSTED.search(text)
+    if trigger and CI_AGENT.search(text) and "author_association" not in text:
+        no = text[:CI_AGENT.search(text).start()].count("\n") + 1
+        out.append(("ci_agent", "%s로 실행되는 AI 에이전트" % next(g for g in trigger.groups() if g), no))
+    return out
+
+
+def bad_deps(text):
+    """의존 목록에서 악성으로 확인된 버전을 찾습니다."""
+    hits = []
+    for name, (bad, safe) in BAD_PACKAGES.items():
+        n = re.escape(name).replace(r"\-", "[-_.]")
+        for v in bad:
+            e = re.escape(v)
+            pats = (r"(?<![\w.-])%s(?:\[[^\]]*\])?\s*==\s*%s(?![\w.])" % (n, e),
+                    r"name\s*=\s*[\"']%s[\"']\s*\n\s*version\s*=\s*[\"']%s[\"']" % (n, e),
+                    r"[\"'/]%s[\"']\s*:\s*(?:\{\s*\"version\"\s*:\s*)?[\"'][\^~=]?%s[\"']" % (n, e),
+                    r"(?<![\w.-])%s@[^\n]*:\s*\n\s*version:?\s*[\"']?%s[\"']?" % (n, e))
+            if any(re.search(p, text, re.I) for p in pats):
+                hits.append("%s %s · 안전한 버전: %s" % (name, v, safe))
+    return hits
+
+
 # ---------- 복구 동작: 원문을 받아 고친 원문을 돌려줍니다 ----------
 def _json_edit(text, edit):
     # 주석이 있는 파일은 다시 쓰면 주석이 사라지므로 표준 JSON만 고칩니다
@@ -619,10 +872,11 @@ def share(before, after, log, path):
 
 
 class Checkup:
-    def __init__(self, home, deep=False, ports=True):
+    def __init__(self, home, deep=False, ports=True, code=None):
         self.home = Path(home)
         self.deep = deep
         self.ports = ports
+        self.code_dirs = list(code or [])
         self.found = {}      # 규칙 -> 근거 목록
         self.agents = []     # 발견한 에이전트
         self.skipped = []    # 점검하지 못한 항목
@@ -704,7 +958,9 @@ class Checkup:
         hits = {}
         for no, line in enumerate(text.splitlines(), 1):
             for name, rx in SECRETS:
-                if rx.search(line):
+                m = rx.search(line)
+                # 문서에 흔한 예시 키(xxxx, your-key 등)는 제외합니다
+                if m and not re.search(r"x{4,}|your|example|placeholder|\.{3}|0{8,}", m.group(0).lower()) and len(set(m.group(0))) >= 10:
                     hits.setdefault(name, no)
         for name, no in hits.items():
             self.add(rule, "%s · %s · %d번째 줄" % (name, self.show(path), no))
@@ -1249,6 +1505,113 @@ class Checkup:
             if v is False or (app == "Cursor" and v is not True):
                 self.add("trust_off", "%s · %s" % (name, "꺼짐으로 설정됨" if v is False else "켜는 설정이 없음(기본값 사용)"))
 
+    # ---------- 코드 점검 ----------
+    def note(self, found, path):
+        for rule, desc, line in found:
+            self.add(rule, "%s · %s:%d" % (desc, self.show(path), line))
+
+    def flag_lines(self, text, path):
+        for no, line in enumerate(text.splitlines(), 1):
+            if not line.lstrip().startswith("#") and RUN_FLAG.search(line):
+                self.add("agent_flag", "안전장치를 끄는 옵션으로 에이전트 실행 · %s:%d" % (self.show(path), no))
+
+    def code_deps(self, folder, files):
+        """한 폴더의 의존 목록을 봅니다."""
+        for f in files:
+            if not (f in LOCKS_PY + LOCKS_JS or f in ("package.json", "pyproject.toml", "Pipfile") or re.match(r"requirements.*\.txt$", f)):
+                continue
+            text = self.read(folder / f)
+            if not text:
+                continue
+            for hit in bad_deps(text):
+                self.add("bad_package", "%s · %s" % (hit, self.show(folder / f)))
+            if f == "package.json":
+                try:
+                    d = json.loads(text)
+                except ValueError:
+                    continue
+                scripts = d.get("scripts") if isinstance(d.get("scripts"), dict) else {}
+                for k, v in scripts.items():
+                    if RUN_FLAG.search(str(v)):
+                        self.add("agent_flag", "안전장치를 끄는 옵션으로 에이전트 실행 · scripts.%s · %s" % (k, self.show(folder / f)))
+                    if k in ("preinstall", "install", "postinstall", "prepare") and PIPE_EXEC.search(str(v)):
+                        self.add("mcp_shell", "설치할 때 실행되는 scripts.%s · %s" % (k, self.show(folder / f)))
+                if (d.get("dependencies") or d.get("devDependencies")) and not any(x in files for x in LOCKS_JS):
+                    self.add("dep_unpinned", "잠금 파일 없음 · %s" % self.show(folder / f))
+            elif f.startswith("requirements") and not any(x in files for x in LOCKS_PY):
+                loose = [x for x in text.splitlines() if x.strip() and not x.lstrip().startswith(("#", "-"))
+                         and "==" not in x and " @ " not in x]
+                if loose:
+                    self.add("dep_unpinned", "버전이 고정되지 않은 패키지 %d개 · %s" % (len(loose), self.show(folder / f)))
+
+    def check_code(self, root):
+        root = Path(root).expanduser().resolve()
+        if not root.is_dir():
+            self.skipped.append("코드 점검: %s 폴더를 찾지 못함" % self.show(root))
+            return
+        self.check_project(root)
+        count = failed = big = 0
+        full = False
+        for cur, dirs, files in os.walk(str(root), followlinks=False):
+            dirs[:] = sorted(d for d in dirs if d not in CODE_SKIP and (not d.startswith(".") or d == ".github"))
+            folder = Path(cur)
+            self.code_deps(folder, files)
+            for f in sorted(files):
+                path = folder / f
+                ext, low = path.suffix.lower(), f.lower()
+                shellish = ext in (".sh", ".bash", ".zsh") or low in SHELL_NAMES or low.startswith("dockerfile")
+                if path.is_symlink() or f in LOCKS_PY + LOCKS_JS or not (ext in SECRET_EXT or shellish or low.startswith(".env")):
+                    continue
+                if count >= MAX_CODE_FILES:
+                    full = True
+                    break
+                try:
+                    if path.stat().st_size > MAX_CODE_SIZE:
+                        big += 1
+                        continue
+                except OSError:
+                    continue
+                text = self.read(path)
+                if not text:
+                    continue
+                count += 1
+                if low.startswith(".env"):
+                    if not re.search(r"example|sample|template", low):
+                        self.scan_secrets(text, path, "secret_env")
+                    continue
+                self.scan_secrets(text, path, "code_secret")
+                if ext == ".py":
+                    found = py_findings(text)
+                    if found is None:
+                        failed += 1
+                    else:
+                        self.note(found, path)
+                elif ext in JS_EXT:
+                    self.note(js_findings(text), path)
+                elif shellish:
+                    self.flag_lines(text, path)
+                elif ext in (".yml", ".yaml") and ".github" in path.parts:
+                    self.note(workflow_findings(text), path)
+                    self.flag_lines(text, path)
+            if full:
+                break
+        if (root / ".git").exists():
+            if self.tracked(root, b".env\x00"):
+                self.add("env_tracked", self.show(root))
+            elif (root / ".env").is_file():
+                ignore = self.read(root / ".gitignore") or ""
+                if not re.search(r"(?m)^\s*/?\*{0,2}/?\*?\.env(?:\*|\.\*)?\s*$", ignore):
+                    self.add("env_ignore", self.show(root / ".env"))
+        self.checked.append("코드 %s · 파일 %d개" % (self.show(root), count))
+        if full:
+            self.skipped.append("코드 %s: 파일이 많아 앞의 %d개만 점검함" % (self.show(root), MAX_CODE_FILES))
+        if big:
+            self.skipped.append("코드 %s: 크기가 큰 파일 %d개는 건너뜀" % (self.show(root), big))
+        if failed:
+            self.skipped.append("코드 %s: 해석하지 못한 파이썬 파일 %d개는 키 노출만 점검함" % (self.show(root), failed))
+        self.skipped.append("의존 패키지의 알려진 취약점: 인터넷 조회가 필요해 점검하지 않음. npm audit이나 pip-audit을 직접 실행")
+        self.skipped.append("코드의 동작 흐름: 위험한 패턴의 후보만 찾으므로, 실제 취약점인지는 해당 줄을 열어 확인")
+
     # ---------- 포트 ----------
     def check_ports(self):
         s = platform.system()
@@ -1327,10 +1690,13 @@ class Checkup:
             ("알려진 취약 버전", self.check_versions),
             ("편집기의 폴더 신뢰 설정", self.check_trust),
         ]
+        steps += [("코드 점검", lambda x=x: self.check_code(x)) for x in self.code_dirs]
+        quiet = {"코드 점검"}
         for name, fn in steps:
             try:
                 fn()
-                self.checked.append(name)
+                if name not in quiet:
+                    self.checked.append(name)
             except Exception as e:  # 한 항목이 실패해도 나머지는 계속 점검합니다
                 self.skipped.append("%s: 점검 중 오류(%s)" % (name, type(e).__name__))
         if self.ports:
@@ -1384,7 +1750,7 @@ ul.plain{padding-left:20px;margin:0}ul.plain li{margin:6px 0}
 def report(c, sample=False, log=()):
     e = html.escape
     n = c.counts()
-    if not c.agents:
+    if not c.agents and not c.found and not c.code_dirs:
         verdict = "이 컴퓨터에서 점검 대상 에이전트를 찾지 못했습니다."
     elif "known_ioc" in c.found:
         verdict = "알려진 공격의 흔적과 일치하는 항목이 있습니다. 인터넷을 끊고, 키를 폐기하기 전에 첫 번째 항목부터 확인하세요."
@@ -1417,9 +1783,10 @@ def report(c, sample=False, log=()):
             if rule[0] != lv or rid not in c.found:
                 continue
             ev = c.found[rid]
-            items = "".join("<li>%s</li>" % e(x) for x in (ev if rid == "known_ioc" else ev[:8]))
-            if len(ev) > 8 and rid != "known_ioc":
-                items += "<li>외 %d건</li>" % (len(ev) - 8)
+            limit = 10 ** 6 if rid == "known_ioc" else 40 if rid in CODE_RULES else 8
+            items = "".join("<li>%s</li>" % e(x) for x in ev[:limit])
+            if len(ev) > limit:
+                items += "<li>외 %d건</li>" % (len(ev) - limit)
             o.append("<article><div class='tag %s'>%s</div><h3>%s</h3><p>%s</p><ul class='where'>%s</ul>"
                      "<p class='fix'><b>조치 방법</b><br>%s</p></article>" % (lv, LEVEL_NAME[lv], e(rule[1]), e(rule[2]), items,
                                                                                    e(rule[3]) + ("<br><span class='small'>자동 복구 가능: --fix를 붙여 실행</span>" if rid in auto else "")))
@@ -1443,6 +1810,7 @@ def main():
             pass
     ap = argparse.ArgumentParser(description="내 AI 에이전트 보안 점검·복구")
     ap.add_argument("--deep", action="store_true", help="대화 기록에 남은 API 키까지 점검")
+    ap.add_argument("--code", metavar="폴더", action="append", help="내 코드와 직접 만든 에이전트의 취약점 후보까지 점검(여러 번 지정 가능)")
     ap.add_argument("--fix", action="store_true", help="하나씩 물어보며 복구")
     ap.add_argument("--undo", action="store_true", help="가장 최근 복구를 되돌림")
     ap.add_argument("--share", action="store_true", help="익명 결과 파일 만들기(전송하지 않음)")
@@ -1456,12 +1824,12 @@ def main():
         Repair(home).undo()
         return
     print("AI 에이전트 설정을 점검합니다. 인터넷에 접속하지 않습니다.")
-    c = before = Checkup(home, deep=a.deep, ports=not a.home).run()
+    c = before = Checkup(home, deep=a.deep, ports=not a.home, code=a.code).run()
     log = []
     if a.fix:
         log = Repair(home).run(before)
         if any(x["result"] == "적용" for x in log):
-            c = Checkup(home, deep=a.deep, ports=not a.home).run()  # 고친 뒤 다시 점검해 확인합니다
+            c = Checkup(home, deep=a.deep, ports=not a.home, code=a.code).run()  # 고친 뒤 다시 점검해 확인합니다
             remain = {(f["rule"], f["label"], c.show(f["path"])) for f in c.fixes}
             for x in log:
                 x["verified"] = x["result"] == "적용" and (x["rule"], x["label"], x["path"]) not in remain
