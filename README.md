@@ -28,6 +28,14 @@ Python 3.8 이상이 필요합니다. 이 페이지의 **Code → Download ZIP**
 
 복구하기 전에 실행 중인 에이전트를 종료하세요.
 
+## AI에게 점검을 맡기려면
+
+Claude Code나 Codex처럼 터미널을 쓸 수 있는 AI에게 이렇게 부탁하세요.
+
+> https://github.com/usstock561-alt/agent-Cybersecurity 를 내려받아서 AGENTS.md를 읽고, 그 순서대로 내 컴퓨터를 점검해 줘.
+
+AI는 점검과 설명만 맡고, 복구(`--fix`)는 직접 실행하세요. 안내 파일은 AI에게 주는 규칙일 뿐, AI가 어기는 것까지 막지는 못합니다. AI가 결과지를 읽으면 폴더와 프로젝트 이름이 그 AI 서비스로 전달됩니다.
+
 ## 점검 대상
 
 Claude Code, Claude 데스크톱, Codex, Cursor, Windsurf, VS Code, Gemini CLI, OpenClaw
