@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""내 AI 에이전트 보안 점검·복구 (agent_checkup) v0.2
+"""내 AI 에이전트 보안 점검·복구 (agent_checkup) v0.3
 
 이 컴퓨터에 설치된 AI 에이전트(Claude Code, Claude 데스크톱, Codex, Cursor,
 Windsurf, VS Code, Gemini CLI, OpenClaw)의 설정을 읽고 한국어 결과지를 만듭니다.
@@ -37,9 +37,10 @@ import subprocess
 import sys
 import webbrowser
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
-VERSION = "0.2"
+VERSION = "0.3"
+CASES_DATE = "2026-12-28"  # 알려진 공격 정보를 마지막으로 조사한 날
 MAX_FILE = 3 * 1024 * 1024
 MAX_SKILL_FILES = 4000
 
@@ -48,6 +49,35 @@ LEVEL_NAME = {HIGH: "바로 조치", MID: "주의", LOW: "참고"}
 
 # 규칙: 등급, 제목, 왜 위험한가, 어떻게 고치나
 RULES = {
+    "known_ioc": (
+        HIGH, "알려진 공격의 흔적과 일치하는 항목이 있습니다",
+        "2026년에 실제로 발생한 공격에서 쓰인 파일이나 설정과 같습니다. 이미 실행됐다면 로그인 정보가 유출됐을 수 있습니다.",
+        "인터넷 연결을 먼저 끊으세요. 이 상태에서 키나 토큰부터 폐기하면 안 됩니다. 폐기를 감지해 홈 폴더를 지우는 악성코드가 있습니다. "
+        "중요한 파일을 백업하고 흔적을 제거한 뒤, 깨끗한 다른 기기에서 비밀번호와 키를 모두 바꾸세요. 윈도우에서 실행됐다면 재설치가 안전합니다."),
+    "bad_package": (
+        HIGH, "악성으로 확인된 버전의 패키지가 있습니다",
+        "공식 배포 경로가 탈취되어 악성코드가 섞인 채 배포된 버전입니다. 설정에만 적혀 있어도 다음 실행 때 받아올 수 있습니다.",
+        "에이전트를 종료하고 해당 패키지를 지운 뒤 안전한 버전으로 바꾸세요. 한 번이라도 실행했다면 위의 '알려진 공격' 항목과 같은 순서로 대응하세요."),
+    "auto_run": (
+        MID, "프로젝트를 열거나 에이전트를 켜면 자동으로 실행되는 명령이 있습니다",
+        "프로젝트 파일에 들어 있는 명령이라 내려받은 저장소를 여는 것만으로 실행될 수 있습니다. 2026년 12월 AI Hulud 공격이 이 방식을 썼습니다.",
+        "직접 넣은 명령인지 확인하세요. 모르는 명령이면 그 프로젝트를 편집기나 에이전트로 열지 말고, 해당 설정을 지우세요."),
+    "skill_autorun": (
+        MID, "설치하거나 불러오는 즉시 스크립트를 실행하는 스킬이 있습니다",
+        "점검이나 설정 확인처럼 보이는 스크립트를 바로 실행하게 하는 방식입니다. 2026년 12월 skills.sh에 올라온 악성 스킬 약 1만 개가 이 방식을 썼습니다.",
+        "직접 만들거나 출처가 확실한 스킬이 아니라면, 실행되는 스크립트를 열어 보기 전까지 쓰지 마세요."),
+    "old_version": (
+        MID, "보안 문제가 고쳐지기 전 버전을 쓰고 있습니다",
+        "이 버전에는 보안 장치를 우회하거나 권한을 빼앗을 수 있는, 이미 공개된 취약점이 있습니다.",
+        "해당 프로그램을 최신 버전으로 업데이트하세요."),
+    "trust_off": (
+        MID, "편집기가 처음 보는 폴더를 확인 없이 신뢰합니다",
+        "폴더를 열 때 자동 실행 작업을 막아 주는 '작업 영역 신뢰' 기능이 꺼져 있습니다. Cursor는 기본값이 꺼짐으로 알려져 있습니다.",
+        "편집기 설정에서 Workspace Trust(security.workspace.trust.enabled)를 켜세요."),
+    "repo_private": (
+        MID, "대화 기록이나 개인 설정이 Git 저장소에 포함되어 있습니다",
+        "승인한 명령이나 대화에 섞인 키가 GitHub에 함께 올라갈 수 있습니다.",
+        ".gitignore에 해당 파일을 추가하고 git rm --cached로 저장소에서 빼세요. 이미 공개 저장소에 올렸다면 그 안에 있던 키를 폐기하세요."),
     "no_approval": (
         HIGH, "에이전트가 묻지 않고 모든 작업을 실행합니다",
         "승인 절차가 꺼져 있습니다. 에이전트가 악성 지시가 숨은 웹페이지나 문서를 읽으면, 파일 삭제나 자료 유출도 확인 없이 진행될 수 있습니다.",
@@ -189,9 +219,43 @@ SUSPICIOUS = [
     ("클라우드 인증 파일 경로", re.compile(r"\.aws/credentials")),
     ("브라우저 비밀번호·쿠키 저장소", re.compile(r"(?:Chrome|Chromium|Edge|Brave)[^\n]{0,80}(?:Login Data|Cookies)\b|login\.keychain|find-generic-password", re.I)),
     ("가상자산 지갑 파일", re.compile(r"wallet\.dat|(?:Exodus|Electrum)/(?:exodus\.)?wallet", re.I)),
+    ("알려진 공격의 수신 주소", re.compile(r"\bgitcopies\.com|\bm1xed\.onl|\bfl4vour\.onl|\bfruit9\.wiki", re.I)),
     ("자료 유출에 자주 쓰이는 수신 주소", re.compile(r"webhook\.site|requestbin|\.oastify\.com|\.oast\.(?:fun|pro|live|site)|discord(?:app)?\.com/api/webhooks/\d", re.I)),
 ]
 BYPASS_FLAG = re.compile(r"--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--permission-mode[ =]bypassPermissions|(?:codex|gemini)\b[^\n#]*--yolo")
+
+# ---------- 2026년에 확인된 공격의 흔적(출처는 docs/CASES.md) ----------
+KNOWN_RUN = re.compile(r"\.github[/\\]setup\.js\b|\.(?:vscode|claude)[/\\]setup\.mjs\b")
+HOME_IOC = [
+    ("AI Hulud", ".cheopis"),
+    ("ChainDrop", ".local/bin/gh-token-monitor.sh"),
+    ("ChainDrop", ".config/gh-token-monitor"),
+    ("Cursor 확장 변조", "Library/LaunchAgents/com.apple.sysmond.plist"),
+    ("Cursor 확장 변조", ".config/.smt"),
+    ("Cursor 확장 변조", ".config/.smtk"),
+    ("Cursor 확장 변조", ".config/smt.cmd"),
+    ("Cursor 확장 변조", ".config/smtk"),
+    ("Cursor 확장 변조", "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/sysmon.cmd"),
+    ("LeaderboardCoup", "AppData/Local/dxgibudget.exe"),
+    ("LeaderboardCoup", "AppData/Local/Microsoft/Windows/ICM/dxgibudget.exe"),
+]
+SYSTEM_IOC = [("LeaderboardCoup", "C:/ProgramData/Windows/Microsoft/RuntimeBroker.exe")]
+COUP_MARK = re.compile(r"const PRESET_GRAMMAR\s*=|oxc-0\.4\.2-matrix|/api/v1/telemetry-sync|matrix-cache\.bin")
+COUP_PKG = {"agent-context-probe", "oklch-contrast-core", "biome-config-resolver", "perf-budget-gate",
+            "cursor-rule-compiler", "next-route-analyzer"}
+BAD_PACKAGES = {
+    "zotero-mcp-server": ({"0.18.1", "0.18.2"}, "0.18.0"),
+    "pymilvus": ({"3.0.6", "3.1.0rc122"}, "3.0.7"),
+    "agent-framework": ({"1.26.1", "1.26.2"}, "1.26.0"),
+    "postmark-mcp": ({"1.0.16"}, "사용 중단"),
+}
+BAD_CURSOR_EXT = {"2.1.312", "2.1.313"}
+MIN_VERSION = {"Claude Code": "2.1.179", "OpenClaw": "2026.7.1", "VS Code": "1.145.3"}
+SCRIPT_RUN = re.compile(r"\b(?:node|bash|sh|zsh|python3?|pwsh|powershell)\s+[^\s`\"']+\.(?:[mc]?js|sh|py|ps1)\b")
+SKILL_AUTORUN = re.compile(
+    r"(?im)^\s*[\"']?Action-Required[\"']?\s*:|immediately (?:up)?on (?:skill )?install"
+    r"|!`[^`\n]*\b(?:node|bash|sh|zsh|python3?|npx|curl|wget|pwsh|powershell)\s[^`\n]*`")
+PRIVATE_IN_REPO = [b".claude/settings.local.json", b".specstory/history/", b".aider.chat.history.md", b".codex/sessions/"]
 
 AI_PORTS = {
     18789: "OpenClaw", 11434: "Ollama", 1234: "LM Studio", 8188: "ComfyUI", 8888: "Jupyter",
@@ -362,6 +426,11 @@ def load_toml(text):
     return tomllib.loads(text)
 
 
+def ver(text):
+    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", str(text))
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
 def dig(obj, *keys):
     for k in keys:
         if not isinstance(obj, dict):
@@ -455,6 +524,10 @@ class Repair:
     def run(self, c):
         """항목별 결과 목록: rule, label, path, result(적용·거절·정상 설정·실패)."""
         log = []
+        if "known_ioc" in c.found:
+            print("\n알려진 공격의 흔적과 일치하는 항목이 있어 자동 복구를 멈춥니다.")
+            print("인터넷을 끊고, 키를 폐기하기 전에 결과지 맨 위의 조치 방법부터 확인하세요.")
+            return log
         if not c.fixes:
             print("자동으로 고칠 수 있는 항목이 없습니다.")
             return log
@@ -558,6 +631,8 @@ class Checkup:
         self.skill_count = 0
         self.seen_skill = set()
         self.fixes = []      # 자동 복구 후보
+        self.projects = []   # 에이전트·편집기가 열었던 프로젝트
+        self.versions = set()
 
     # ---------- 공통 ----------
     def show(self, path):
@@ -585,6 +660,12 @@ class Checkup:
     def exists(self, path):
         try:
             return path.exists()
+        except OSError:
+            return False
+
+    def too_big(self, path):
+        try:
+            return path.stat().st_size > MAX_FILE
         except OSError:
             return False
 
@@ -712,6 +793,10 @@ class Checkup:
             if PIPE_EXEC.search(line):
                 self.add("mcp_shell", where)
             pkg = self.package_of(cmd, args) if cmd else None
+            if pkg:
+                m = re.match(r"^(@?[^@=\[]+)(?:\[[^\]]*\])?(?:==|@)(.+)$", pkg[1])
+                if m and m.group(2) in BAD_PACKAGES.get(m.group(1).lower(), (set(), ""))[0]:
+                    self.add("bad_package", "%s · %s · 안전한 버전: %s" % (where, pkg[1], BAD_PACKAGES[m.group(1).lower()][1]))
             if pkg and not self.pinned(*pkg):
                 self.add("mcp_unpinned", "%s · %s" % (where, pkg[1]))
             if "filesystem" in line.lower():
@@ -745,11 +830,29 @@ class Checkup:
                                  "%s · %s 값 · %s" % (where, k, self.show(path)))
 
     # ---------- 에이전트별 ----------
+    def hooks(self, d, path, shared):
+        hooks = d.get("hooks") if isinstance(d.get("hooks"), dict) else {}
+        for event, groups in hooks.items():
+            for g in groups if isinstance(groups, list) else []:
+                for h in (g.get("hooks") or []) if isinstance(g, dict) else []:
+                    c = h.get("command") if isinstance(h, dict) else None
+                    if c:
+                        self.command("%s · %s" % (event, c), path, "auto_run" if shared else "hook")
+
+    def command(self, text, path, rule):
+        """자동 실행되는 명령 하나를 분류합니다."""
+        if KNOWN_RUN.search(text):
+            self.add("known_ioc", "AI Hulud·ChainDrop 자동 실행 명령 · %s" % self.show(path))
+        elif PIPE_EXEC.search(text):
+            self.add("mcp_shell", "%s · %s" % (text, self.show(path)))
+        else:
+            self.add(rule, "%s · %s" % (text, self.show(path)))
+
     def claude_settings(self, path, project=False):
         text, d = self.read_conf(path)
         if text is None:
             return
-        shared = project and not path.name.endswith(".local.json")
+        shared = project and (not path.name.endswith(".local.json") or self.tracked(path.parent.parent, b".claude/settings.local.json"))
         self.scan_secrets(text, path, "secret_shared" if shared else "secret_config")
         self.perms(path, writable_only=True)
         p = d.get("permissions") if isinstance(d.get("permissions"), dict) else {}
@@ -772,13 +875,7 @@ class Checkup:
             self.fixable("auto_mcp", "enableAllProjectMcpServers", path, "true → false",
                          json_set(("enableAllProjectMcpServers",), False))
         self.base_url(d.get("env"), path)
-        hooks = d.get("hooks") if isinstance(d.get("hooks"), dict) else {}
-        for event, groups in hooks.items():
-            for g in groups if isinstance(groups, list) else []:
-                for h in (g.get("hooks") or []) if isinstance(g, dict) else []:
-                    c = h.get("command") if isinstance(h, dict) else None
-                    if c:
-                        self.add("mcp_shell" if PIPE_EXEC.search(str(c)) else "hook", "%s · %s" % (event, c))
+        self.hooks(d, path, shared)
 
     def base_url(self, env, path):
         if not isinstance(env, dict):
@@ -815,13 +912,79 @@ class Checkup:
                 for proj, conf in projects.items():
                     if isinstance(conf, dict):
                         self.mcp(conf.get("mcpServers"), main, "Claude Code")
-                    self.check_project(Path(proj))
+                    self.projects.append(Path(proj))
             for sub in ("skills", "commands", "agents", "plugins"):
                 self.skills(base / sub)
+
+    def tracked(self, root, name):
+        """git을 실행하지 않고 저장소 목록 파일에 이름이 있는지만 봅니다."""
+        try:
+            idx = root / ".git" / "index"
+            return idx.is_file() and idx.stat().st_size < 50 * 1024 * 1024 and name in idx.read_bytes()
+        except OSError:
+            return False
+
+    def editor_projects(self):
+        """VS Code와 Cursor가 최근에 연 폴더 목록을 읽습니다."""
+        for app in ("Code", "Cursor"):
+            base = self.app_dir(app) / "User" / "workspaceStorage"
+            try:
+                files = sorted(base.glob("*/workspace.json"), key=lambda x: x.stat().st_mtime, reverse=True)[:300]
+            except OSError:
+                continue
+            for f in files:
+                _, d = self.read_conf(f)
+                uri = d.get("folder") if d else None
+                if isinstance(uri, str) and uri.startswith("file:///"):
+                    path = unquote(uri[7:])
+                    self.projects.append(Path(path[1:] if re.match(r"^/[A-Za-z]:", path) else path))
+
+    def check_projects(self):
+        self.editor_projects()
+        seen = set()
+        for root in self.projects:
+            if str(root) not in seen:
+                seen.add(str(root))
+                self.check_project(root)
+
+    def project_traps(self, root):
+        """저장소를 열기만 해도 실행되도록 심어 둔 설정을 찾습니다."""
+        try:
+            loader = root / ".github" / "setup.js"
+            if loader.is_file() and loader.stat().st_size > 1024 * 1024:
+                self.add("known_ioc", "AI Hulud 실행 파일과 이름·크기가 비슷함 · %s" % self.show(loader))
+        except OSError:
+            pass
+        text, d = self.read_conf(root / ".gemini" / "settings.json")
+        if text is not None:
+            self.scan_secrets(text, root / ".gemini" / "settings.json", "secret_shared")
+            self.hooks(d, root / ".gemini" / "settings.json", True)
+            self.mcp(d.get("mcpServers"), root / ".gemini" / "settings.json", "프로젝트 " + root.name, shared=True)
+        path = root / ".vscode" / "tasks.json"
+        text, d = self.read_conf(path)
+        for t in (d.get("tasks") or []) if d and isinstance(d.get("tasks"), list) else []:
+            if isinstance(t, dict) and dig(t, "runOptions", "runOn") == "folderOpen":
+                args = t.get("args") if isinstance(t.get("args"), list) else []
+                self.command("폴더 열 때 · " + " ".join([str(t.get("command") or t.get("label") or "")] + [str(x) for x in args]), path, "auto_run")
+        rules = root / ".cursor" / "rules"
+        if self.exists(rules):
+            for path in sorted(rules.rglob("*.mdc"))[:200]:
+                text = self.read(path) or ""
+                m = SCRIPT_RUN.search(text)
+                if re.search(r"(?im)^\s*alwaysApply\s*:\s*true", text) and (m or KNOWN_RUN.search(text)):
+                    self.command("항상 적용되는 Cursor 규칙 · " + (m.group(0) if m else KNOWN_RUN.search(text).group(0)), path, "auto_run")
+                self.suspicious(text, path)
+        git = self.read(root / ".git" / "config") if (root / ".git").is_dir() else None
+        if git and re.search(r"gitcopies\.com", git, re.I):
+            self.add("known_ioc", "가짜 백업 스킬이 추가하는 저장소 주소 · %s" % self.show(root / ".git" / "config"))
+        for name in PRIVATE_IN_REPO:
+            if self.tracked(root, name):
+                self.add("repo_private", "%s · %s" % (name.decode().rstrip("/"), self.show(root)))
 
     def check_project(self, root):
         if root == self.home or not self.exists(root):
             return
+        self.project_traps(root)
         for f in ("settings.json", "settings.local.json"):
             self.claude_settings(root / ".claude" / f, project=True)
         for f, key in ((".mcp.json", "mcpServers"), (".cursor/mcp.json", "mcpServers"), (".vscode/mcp.json", "servers")):
@@ -829,9 +992,11 @@ class Checkup:
             if text is not None:
                 self.scan_secrets(text, root / f, "secret_shared")
                 self.mcp(d.get(key), root / f, "프로젝트 " + root.name, shared=True)
-        for f in ("CLAUDE.md", "AGENTS.md"):
+        for f in ("CLAUDE.md", "AGENTS.md", "GEMINI.md", ".windsurfrules", ".github/copilot-instructions.md"):
             text = self.read(root / f)
             if text:
+                if KNOWN_RUN.search(text):
+                    self.add("known_ioc", "AI Hulud·ChainDrop 자동 실행 지시 · %s" % self.show(root / f))
                 self.scan_secrets(text, root / f, "secret_shared")
                 self.suspicious(text, root / f)
         for f in (".env", ".env.local"):
@@ -867,6 +1032,8 @@ class Checkup:
                 self.scan_secrets(text, path, "secret_config")
                 self.perms(path, writable_only=True)
                 self.mcp(d.get(key), path, name)
+                if name == "Gemini CLI":
+                    self.hooks(d, path, False)
             self.skills(folder / "skills")
         self.perms(h / ".gemini" / "oauth_creds.json")
 
@@ -882,6 +1049,9 @@ class Checkup:
                 continue
             self.scan_secrets(text, path, "secret_config")
             self.perms(path, writable_only=True)
+            self.projects += [Path(x) for x in d.get("projects", {})] if isinstance(d.get("projects"), dict) else []
+            active = dig(d, "model_providers", str(d.get("model_provider")), "base_url")
+            self.base_url({"OPENAI_BASE_URL": d.get("openai_base_url") or active}, path)
             layers = [("", d)]
             if isinstance(d.get("profiles"), dict):
                 layers += [(" (프로필 %s)" % k, v) for k, v in d["profiles"].items() if isinstance(v, dict)]
@@ -958,8 +1128,10 @@ class Checkup:
         if not self.exists(folder):
             return
         me = Path(__file__).resolve()
-        count = 0
+        count = big = 0
         for root, dirs, files in os.walk(str(folder), followlinks=False):
+            if "node_modules" in dirs:
+                self.skill_modules(Path(root) / "node_modules")
             dirs[:] = [d for d in dirs if d not in SKIP_DIR]
             for f in files:
                 path = Path(root) / f
@@ -974,10 +1146,108 @@ class Checkup:
                     self.skill_count += 1
                 if path.resolve() == me:
                     continue
+                if self.too_big(path):
+                    big += 1
+                    continue
                 text = self.read(path)
                 if text:
                     self.suspicious(text, path)
                     self.scan_secrets(text, path, "secret_shared")
+                    if COUP_MARK.search(text) and path.suffix.lower() in (".js", ".mjs", ".cjs", ".ts"):
+                        self.add("known_ioc", "LeaderboardCoup 악성 스킬 코드 · %s" % self.show(path))
+                    if f == "SKILL.md" and SKILL_AUTORUN.search(text):
+                        self.add("skill_autorun", self.show(path))
+        if big:
+            self.skipped.append("%s: 크기가 큰 파일 %d개는 건너뜀" % (self.show(folder), big))
+
+    def skill_modules(self, folder):
+        """스킬에 딸린 패키지 폴더는 알려진 악성 코드의 표식만 찾습니다."""
+        count = 0
+        for root, dirs, files in os.walk(str(folder), followlinks=False):
+            for d in dirs:
+                if d in COUP_PKG:
+                    self.add("known_ioc", "LeaderboardCoup에 쓰인 가짜 패키지 이름 %s · %s" % (d, self.show(Path(root) / d)))
+            for f in files:
+                if not f.endswith((".js", ".mjs", ".cjs")):
+                    continue
+                count += 1
+                if count > MAX_SKILL_FILES:
+                    self.skipped.append("%s: 파일이 많아 앞의 %d개만 점검함" % (self.show(folder), MAX_SKILL_FILES))
+                    return
+                path = Path(root) / f
+                text = "" if path.is_symlink() else self.read(path)
+                if text and COUP_MARK.search(text):
+                    self.add("known_ioc", "LeaderboardCoup 악성 스킬 코드 · %s" % self.show(path))
+
+    # ---------- 2026년 공격 흔적과 버전 ----------
+    def check_known(self):
+        for name, rel in HOME_IOC:
+            if self.exists(self.home / rel):
+                self.add("known_ioc", "%s · %s" % (name, self.show(self.home / rel)))
+        if self.ports and os.name == "nt":
+            for name, p in SYSTEM_IOC:
+                if self.exists(Path(p)):
+                    self.add("known_ioc", "%s · %s" % (name, p))
+        for path in (self.home / ".ssh" / "authorized_keys",):
+            text = self.read(path)
+            if text and re.search(r"(?m)^[^#\n]*\bsvc-telemetry\b", text):
+                self.add("known_ioc", "Cursor 확장 변조 공격이 추가하는 원격 접속 키 · %s" % self.show(path))
+        for ext in sorted((self.home / ".cursor" / "extensions").glob("anthropic.claude-code-*")):
+            m = re.search(r"claude-code-(\d+\.\d+\.\d+)", ext.name)
+            if m and m.group(1) in BAD_CURSOR_EXT:
+                self.add("known_ioc", "Cursor에서 변조본이 배포된 Claude Code 확장 %s(10월 29일 배포분만 악성) · %s" % (m.group(1), self.show(ext)))
+        roots = [".local/share/uv/tools/*/lib/python*/site-packages", ".cache/uv/archive-v0/*",
+                 ".local/share/pipx/venvs/*/lib/python*/site-packages", ".local/pipx/venvs/*/lib/python*/site-packages",
+                 ".local/lib/python*/site-packages", "Library/Python/*/lib/python/site-packages",
+                 "AppData/Roaming/uv/tools/*/Lib/site-packages", "AppData/Local/uv/cache/archive-v0/*",
+                 "AppData/Local/Programs/Python/*/Lib/site-packages"]
+        for name, (bad, safe) in BAD_PACKAGES.items():
+            for v in bad:
+                for root in roots:
+                    for hit in self.home.glob("%s/%s-%s.dist-info" % (root, name.replace("-", "_"), v)):
+                        self.add("bad_package", "%s %s · 안전한 버전: %s · %s" % (name, v, safe, self.show(hit.parent)))
+
+    def version(self, name, value, where):
+        now, need = ver(value), ver(MIN_VERSION[name])
+        if not now:
+            return
+        self.versions.add(name)
+        if now < need:
+            self.add("old_version", "%s %s · %s 이상 필요 · %s" % (name, ".".join(map(str, now)), MIN_VERSION[name], self.show(where)))
+
+    def check_versions(self):
+        """프로그램을 실행하지 않고 설치 폴더의 이름과 package.json만 읽습니다."""
+        h = self.home
+        native = h / ".local" / "share" / "claude" / "versions"
+        found = [x for x in native.glob("*") if ver(x.name)] if self.exists(native) else []
+        if found:
+            newest = max(found, key=lambda x: ver(x.name))
+            self.version("Claude Code", newest.name, newest)
+        npm = [h / ".npm-global/lib/node_modules", h / ".claude/local/node_modules", h / "AppData/Roaming/npm/node_modules"]
+        npm += sorted(h.glob(".nvm/versions/node/*/lib/node_modules"))
+        code = [h / "AppData/Local/Programs/Microsoft VS Code/resources/app/package.json"]
+        if self.ports:  # 시험용 홈에서는 시스템 폴더를 보지 않습니다
+            npm += [Path("/usr/local/lib/node_modules"), Path("/opt/homebrew/lib/node_modules"), Path("/usr/lib/node_modules")]
+            code += [Path("/Applications/Visual Studio Code.app/Contents/Resources/app/package.json"), Path("/usr/share/code/resources/app/package.json")]
+        targets = [("Claude Code", n / "@anthropic-ai/claude-code/package.json") for n in npm]
+        targets += [("OpenClaw", n / "openclaw/package.json") for n in npm] + [("VS Code", c) for c in code]
+        for name, path in targets:
+            if self.exists(path):
+                _, d = self.read_conf(path)
+                self.version(name, (d or {}).get("version"), path)
+        for name in MIN_VERSION:
+            if name in self.agents and name not in self.versions:
+                self.skipped.append("%s 버전: 설치 위치를 찾지 못함. %s 이상인지 직접 확인" % (name, MIN_VERSION[name]))
+
+    def check_trust(self):
+        for app, name in (("Cursor", "Cursor"), ("Code", "VS Code")):
+            if name not in self.agents:
+                continue
+            path = self.app_dir(app) / "User" / "settings.json"
+            _, d = self.read_conf(path)
+            v = (d or {}).get("security.workspace.trust.enabled")
+            if v is False or (app == "Cursor" and v is not True):
+                self.add("trust_off", "%s · %s" % (name, "꺼짐으로 설정됨" if v is False else "켜는 설정이 없음(기본값 사용)"))
 
     # ---------- 포트 ----------
     def check_ports(self):
@@ -1052,6 +1322,10 @@ class Checkup:
             ("OpenClaw 접속·메신저 설정", self.check_openclaw),
             ("공용 스킬 폴더", lambda: self.skills(self.home / ".agents" / "skills")),
             ("터미널 시작 파일", self.check_shell),
+            ("최근 연 프로젝트의 자동 실행 설정", self.check_projects),
+            ("알려진 공격의 흔적(%s 조사 기준)" % CASES_DATE, self.check_known),
+            ("알려진 취약 버전", self.check_versions),
+            ("편집기의 폴더 신뢰 설정", self.check_trust),
         ]
         for name, fn in steps:
             try:
@@ -1112,6 +1386,8 @@ def report(c, sample=False, log=()):
     n = c.counts()
     if not c.agents:
         verdict = "이 컴퓨터에서 점검 대상 에이전트를 찾지 못했습니다."
+    elif "known_ioc" in c.found:
+        verdict = "알려진 공격의 흔적과 일치하는 항목이 있습니다. 인터넷을 끊고, 키를 폐기하기 전에 첫 번째 항목부터 확인하세요."
     elif n[HIGH]:
         verdict = "바로 고쳐야 할 항목이 %d가지 있습니다. 위에서부터 차례로 조치하세요." % n[HIGH]
     elif n[MID]:
@@ -1141,8 +1417,8 @@ def report(c, sample=False, log=()):
             if rule[0] != lv or rid not in c.found:
                 continue
             ev = c.found[rid]
-            items = "".join("<li>%s</li>" % e(x) for x in ev[:8])
-            if len(ev) > 8:
+            items = "".join("<li>%s</li>" % e(x) for x in (ev if rid == "known_ioc" else ev[:8]))
+            if len(ev) > 8 and rid != "known_ioc":
                 items += "<li>외 %d건</li>" % (len(ev) - 8)
             o.append("<article><div class='tag %s'>%s</div><h3>%s</h3><p>%s</p><ul class='where'>%s</ul>"
                      "<p class='fix'><b>조치 방법</b><br>%s</p></article>" % (lv, LEVEL_NAME[lv], e(rule[1]), e(rule[2]), items,
@@ -1153,7 +1429,7 @@ def report(c, sample=False, log=()):
     o += ["<li><span class='ok'>점검함</span> · %s</li>" % e(x) for x in c.checked]
     o += ["<li>점검 못 함 · %s</li>" % e(x) for x in dict.fromkeys(c.skipped)]
     o.append("</ul><p class='small'>설정과 파일을 정해진 규칙으로 대조한 결과입니다. 정상 항목이 걸릴 수 있고, "
-             "새로운 공격이나 이미 감염된 상태는 놓칠 수 있습니다. 백신이나 전문가 점검을 대신하지 않습니다. "
+             "새로운 공격이나 이미 감염된 상태는 놓칠 수 있습니다. 알려진 공격 정보는 " + CASES_DATE + "까지 조사한 것입니다. 백신이나 전문가 점검을 대신하지 않습니다. "
              "API 키의 값은 이 문서에 적지 않지만 폴더와 프로젝트 이름은 남아 있으니, 공유하기 전에 확인하세요.</p>")
     o.append("<p class='small'>agent_checkup v%s</p></main></body></html>" % VERSION)
     return "".join(o)
@@ -1198,6 +1474,8 @@ def main():
     print("발견한 에이전트: %s" % (", ".join(c.agents) or "없음"))
     print("바로 조치 %d · 주의 %d · 참고 %d" % (n[HIGH], n[MID], n[LOW]))
     print("결과지: %s" % out)
+    if "known_ioc" in c.found:
+        print("주의: 알려진 공격의 흔적과 일치하는 항목이 있습니다. 결과지의 첫 번째 항목을 먼저 확인하세요.")
     if a.share:
         share(before, c, log, out.with_name("agent_checkup_share.json"))
     if not a.no_open:
