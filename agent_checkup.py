@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""내 AI 에이전트 보안 점검·복구 (agent_checkup) v0.5
+"""내 AI 에이전트 보안 점검·복구 (agent_checkup) v0.5.1
 
 이 컴퓨터에 설치된 AI 에이전트(Claude Code, Claude 데스크톱, Codex, Cursor,
 Windsurf, VS Code, Gemini CLI, OpenClaw, OpenCode)의 설정을 읽고 한국어 결과지를 만듭니다.
@@ -9,7 +9,8 @@ Windsurf, VS Code, Gemini CLI, OpenClaw, OpenCode)의 설정을 읽고 한국어
   - 기본 점검은 읽기만 합니다. 새로 만드는 파일은 결과지 하나뿐입니다.
     --track을 붙이면 비교용 요약 파일 하나를 홈 폴더의 .agent_checkup에 더 만듭니다.
   - --fix를 붙였을 때만, 항목마다 물어보고 동의한 것만 고칩니다.
-    고치기 전 원본은 홈 폴더의 .agent_checkup에 보관하며 --undo로 되돌립니다.
+    무엇을 바꿨는지만 홈 폴더의 .agent_checkup에 기록하며 --undo로 되돌립니다.
+    원본 파일의 사본은 만들지 않으므로, 설정 파일에 든 API 키가 기록에 남지 않습니다.
   - 인터넷에 접속하지 않습니다. 어떤 결과도 자동으로 전송하지 않습니다.
   - 비밀번호나 API 키의 값은 화면에도 결과지에도 적지 않습니다.
   - MCP 서버나 스킬을 실행하지 않습니다.
@@ -45,7 +46,7 @@ import webbrowser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-VERSION = "0.5"
+VERSION = "0.5.1"
 CASES_DATE = "2026-12-28"  # 알려진 공격 정보를 마지막으로 조사한 날
 MAX_FILE = 3 * 1024 * 1024
 MAX_SKILL_FILES = 4000
@@ -932,28 +933,56 @@ def os_findings(name, out):
     return label if mark.lower() in (out or "").lower() and not (name == "defender" and "true" in out.lower()) else None
 
 
-def _json_edit(text, edit):
-    # 주석이 있는 파일은 다시 쓰면 주석이 사라지므로 표준 JSON만 고칩니다
-    data = json.loads(text)
-    edit(data)
+def json_style(text, data):
+    """원문과 글자 하나까지 같게 다시 쓸 수 있는 형식을 찾습니다. 못 찾으면 exact가 False."""
     m = re.search(r"\n([ \t]+)\S", text)
-    out = json.dumps(data, ensure_ascii=False, indent=m.group(1) if m else 2)
-    return out + ("\n" if text.endswith("\n") else "")
+    seen = m.group(1) if m else None
+    for nl in ("\n", ""):
+        for indent in (None, 2, 4, "\t", seen):
+            for asc in (False, True):
+                for sep in (None, [",", ":"]):
+                    try:
+                        same = json.dumps(data, ensure_ascii=asc, indent=indent, separators=tuple(sep) if sep else None) + nl == text
+                    except (TypeError, ValueError):
+                        same = False
+                    if same:
+                        return {"indent": indent, "ascii": asc, "sep": sep, "nl": nl, "exact": True}
+    return {"indent": seen or 2, "ascii": False, "sep": None, "nl": "\n" if text.endswith("\n") else "", "exact": False}
+
+
+def json_write(data, style):
+    return json.dumps(data, ensure_ascii=style["ascii"], indent=style["indent"],
+                      separators=tuple(style["sep"]) if style["sep"] else None) + style["nl"]
 
 
 def json_set(keys, value):
-    def edit(d):
-        for k in keys[:-1]:
-            d = d[k]
-        d[keys[-1]] = value
-    return lambda text: _json_edit(text, edit)
+    """복구 작업: 설정값 하나를 바꿉니다."""
+    return {"kind": "set", "keys": list(keys), "value": value}
 
 
 def json_drop_allow(rule):
-    def edit(d):
-        p = d["permissions"]
-        p["allow"] = [x for x in p["allow"] if str(x).strip() != rule]
-    return lambda text: _json_edit(text, edit)
+    """복구 작업: 허용 목록에서 규칙 하나를 뺍니다."""
+    return {"kind": "allow", "rule": rule}
+
+
+# 되돌리기 기록에 남겨도 되는 글자. 이 범위를 벗어나면 자동 복구를 하지 않습니다
+SAFE_VALUE = re.compile(r"[A-Za-z][A-Za-z:_-]{0,39}")
+SAFE_RULE = re.compile(r"(?:Bash|PowerShell)(?:\([A-Za-z0-9 :*._-]{0,40}\))?")
+SAFE_CUT = re.compile(r"(?:[ \t]*(?:--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox"
+                      r"|--permission-mode[ =]bypassPermissions|--yolo|:?danger-full-access))+")
+
+
+def line_change(old, new):
+    """한 줄에서 바뀐 부분 (위치, 새 글자 수, 원래 글자). 원래 글자가 허용 범위 밖이면 None."""
+    limit = min(len(old), len(new))
+    pre = next((i for i in range(limit) if old[i] != new[i]), limit)
+    suf = next((i for i in range(limit) if old[-1 - i] != new[-1 - i]), limit)
+    # 앞에서부터 맞춘 경우와 뒤에서부터 맞춘 경우 가운데 허용 범위에 드는 쪽을 씁니다
+    for a, b in ((pre, min(suf, limit - pre)), (min(pre, limit - suf), suf)):
+        cut = old[a:len(old) - b]
+        if SAFE_CUT.fullmatch(cut):
+            return a, len(new) - b - a, cut
+    return None
 
 
 def codex_sandbox(text):
@@ -999,19 +1028,102 @@ def ask(prompt):
 
 
 class Repair:
-    """동의받은 항목만 고치고, 원본을 보관해 되돌릴 수 있게 합니다."""
+    """동의받은 항목만 고치고, 바꾼 내용만 기록해 되돌릴 수 있게 합니다.
+
+    원본 파일의 사본은 만들지 않습니다. 기록에는 파일 위치, 바꾼 항목의 이름,
+    바꾸기 전 값만 남기며, 그 값은 SAFE_VALUE·SAFE_RULE·SAFE_CUT에 정한 글자만 허용합니다.
+    설정 파일에 API 키가 있어도 기록으로 옮겨 가지 않습니다.
+    """
 
     def __init__(self, home):
         self.root = Path(home) / ".agent_checkup" / "backup"
 
-    def _backup(self, folder, manifest, path):
-        if any(m["path"] == str(path) for m in manifest):
-            return
-        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(str(self.root.parent), 0o700)
-        name = "%03d_%s" % (len(manifest), path.name.lstrip("."))
-        write_safely(folder / name, path.read_bytes(), 0o600)
-        manifest.append({"path": str(path), "file": name, "mode": stat.S_IMODE(path.stat().st_mode), "after": ""})
+    def legacy(self):
+        """v0.4 이하가 만든, 원본 파일 사본이 든 기록 폴더."""
+        out = []
+        for mf in sorted(self.root.glob("*/manifest*.json")) if self.root.exists() else []:
+            if [x for x in mf.parent.iterdir() if x.is_file() and not x.name.startswith("manifest")]:
+                out.append(mf.parent)
+        return sorted(set(out))
+
+    @staticmethod
+    def change(op, text):
+        """(고친 원문, 되돌리기 기록). 안전하게 되돌릴 수 없으면 ValueError."""
+        if op["kind"] in ("set", "allow"):
+            data = json.loads(text)  # 주석이 있는 파일은 다시 쓰면 주석이 사라지므로 표준 JSON만 고칩니다
+            style = json_style(text, data)
+            if op["kind"] == "set":
+                box = data
+                for k in op["keys"][:-1]:
+                    box = box[k]
+                key = op["keys"][-1]
+                had, old = key in box, box.get(key)
+                if not (old is None or isinstance(old, bool) or (isinstance(old, str) and SAFE_VALUE.fullmatch(old))):
+                    raise ValueError("unsafe value")
+                box[key] = op["value"]
+                rec = {"kind": "set", "keys": op["keys"], "had": had, "old": old, "new": op["value"]}
+            else:
+                allow = data["permissions"]["allow"]
+                at = [i for i, x in enumerate(allow) if str(x).strip() == op["rule"]]
+                if not at or not SAFE_RULE.fullmatch(op["rule"]):
+                    raise ValueError("unsafe rule")
+                data["permissions"]["allow"] = [x for i, x in enumerate(allow) if i not in at]
+                rec = {"kind": "allow", "rule": op["rule"], "at": at}
+            rec["style"] = style
+            return json_write(data, style), rec
+        new = op["fn"](text)
+        a, b = text.splitlines(True), new.splitlines(True)
+        if len(a) != len(b):
+            raise ValueError("line count")
+        lines = []
+        for no, (x, y) in enumerate(zip(a, b)):
+            if x != y:
+                hit = line_change(x, y)
+                if hit is None:
+                    raise ValueError("unsafe text")
+                lines.append({"line": no, "at": hit[0], "len": hit[1], "put": hit[2],
+                              "mark": hashlib.sha256(y.encode("utf-8")).hexdigest()[:16]})
+        return new, {"kind": "text", "lines": lines}
+
+    @staticmethod
+    def revert(rec, text):
+        """기록 하나를 지금의 원문에 거꾸로 적용합니다. 그 뒤에 생긴 다른 변경은 건드리지 않습니다."""
+        if rec["kind"] in ("set", "allow"):
+            data = json.loads(text)
+            style = rec["style"] if rec["style"]["exact"] else json_style(text, data)
+            if rec["kind"] == "set":
+                box = data
+                for k in rec["keys"][:-1]:
+                    box = box[k]
+                if rec["had"]:
+                    box[rec["keys"][-1]] = rec["old"]
+                else:
+                    box.pop(rec["keys"][-1], None)
+            else:
+                allow = data.setdefault("permissions", {}).setdefault("allow", [])
+                for i in rec["at"]:
+                    allow.insert(min(i, len(allow)), rec["rule"])
+            return json_write(data, style)
+        lines = text.splitlines(True)
+        for ch in rec["lines"]:
+            mark = lambda i: hashlib.sha256(lines[i].encode("utf-8")).hexdigest()[:16] == ch["mark"]
+            where = [ch["line"]] if ch["line"] < len(lines) and mark(ch["line"]) else [i for i in range(len(lines)) if mark(i)]
+            if len(where) != 1:
+                raise ValueError("line moved")
+            x = lines[where[0]]
+            lines[where[0]] = x[:ch["at"]] + ch["put"] + x[ch["at"] + ch["len"]:]
+        return "".join(lines)
+
+    @staticmethod
+    def describe(rec):
+        """자동으로 되돌리지 못했을 때 사람이 직접 고칠 수 있게 알려 줄 말."""
+        if rec["kind"] == "chmod":
+            return "파일 권한을 %o로" % rec["mode"]
+        if rec["kind"] == "set":
+            return "%s 값을 %s" % (".".join(map(str, rec["keys"])), "%s(으)로" % json.dumps(rec["old"]) if rec["had"] else "지움")
+        if rec["kind"] == "allow":
+            return "permissions.allow에 %s 추가" % rec["rule"]
+        return "; ".join("%d번째 줄에 '%s' 다시 넣기" % (c["line"] + 1, c["put"].strip()) for c in rec["lines"])
 
     def run(self, c):
         """항목별 결과 목록: rule, label, path, result(적용·거절·정상 설정·실패)."""
@@ -1020,11 +1132,15 @@ class Repair:
             print("\n알려진 공격의 흔적과 일치하는 항목이 있어 자동 복구를 멈춥니다.")
             print("인터넷을 끊고, 키를 폐기하기 전에 결과지 맨 위의 조치 방법부터 확인하세요.")
             return log
+        old_copies = self.legacy()
+        if old_copies:
+            print("\n알림: 이전 버전이 만든 복구 기록 %d개에 설정 파일의 사본이 들어 있습니다. API 키가 함께 들어 있을 수 있습니다." % len(old_copies))
+            print("  되돌릴 일이 없으면 이 폴더를 지우세요: %s" % c.show(self.root))
         if not c.fixes:
             print("자동으로 고칠 수 있는 항목이 없습니다.")
             return log
         folder = self.root / datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        manifest = []
+        items = []
         print("\n자동 복구 후보가 %d건 있습니다. 실행 중인 에이전트를 먼저 종료해 주세요." % len(c.fixes))
         print("y = 고치기 / x = 알고 쓰는 정상 설정 / Enter = 건너뛰기")
         for i, f in enumerate(c.fixes, 1):
@@ -1037,23 +1153,25 @@ class Repair:
             if a == "y":
                 try:
                     path = f["path"].resolve()
-                    old = path.read_bytes()
+                    mode = stat.S_IMODE(path.stat().st_mode)
                     if f["op"] == "chmod":
-                        self._backup(folder, manifest, path)
+                        rec = {"kind": "chmod", "mode": mode}
                         os.chmod(str(path), 0o600)
                     else:
-                        new = f["op"](old.decode("utf-8")).encode("utf-8")
+                        old = path.read_bytes().decode("utf-8")
+                        op = f["op"] if isinstance(f["op"], dict) else {"kind": "text", "fn": f["op"]}
+                        new, rec = self.change(op, old)
                         if new == old:
                             raise ValueError("no change")
-                        self._backup(folder, manifest, path)
-                        write_safely(path, new, stat.S_IMODE(path.stat().st_mode))
-                    for m in manifest:
-                        if m["path"] == str(path):
-                            m["after"] = digest(path)
-                    write_safely(folder / "manifest.json", json.dumps(manifest, ensure_ascii=False).encode("utf-8"), 0o600)
+                        write_safely(path, new.encode("utf-8"), mode)
+                    rec["path"] = str(path)
+                    items.append(rec)
+                    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    os.chmod(str(self.root.parent), 0o700)
+                    write_safely(folder / "manifest.json", json.dumps({"v": 2, "items": items}, ensure_ascii=False).encode("utf-8"), 0o600)
                     result = "적용"
                     print("  고쳤습니다.")
-                except (OSError, ValueError, KeyError, TypeError):
+                except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
                     result = "실패"
                     print("  자동으로 고치지 못했습니다. 결과지의 조치 방법을 따라 직접 고쳐 주세요.")
             log.append({"rule": f["rule"], "label": f["label"], "path": c.show(f["path"]), "result": result})
@@ -1065,8 +1183,33 @@ class Repair:
             print("되돌릴 복구 기록이 없습니다.")
             return False
         mf = found[-1]
+        data = json.loads(mf.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return self.undo_legacy(mf, data)
         left = []
-        for m in json.loads(mf.read_text(encoding="utf-8")):
+        for rec in reversed(data["items"]):
+            path = Path(rec["path"])
+            try:
+                if rec["kind"] == "chmod":
+                    os.chmod(str(path), rec["mode"])
+                else:
+                    text = path.read_bytes().decode("utf-8")
+                    write_safely(path, self.revert(rec, text).encode("utf-8"), stat.S_IMODE(path.stat().st_mode))
+                print("되돌림: %s" % path)
+            except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+                left.insert(0, rec)
+                print("자동으로 되돌리지 못했습니다: %s" % path)
+                print("  직접 되돌리려면: %s" % self.describe(rec))
+        if left:
+            write_safely(mf, json.dumps({"v": 2, "items": left}, ensure_ascii=False).encode("utf-8"), 0o600)
+        else:
+            mf.rename(mf.with_name("manifest.undone.json"))
+        return True
+
+    def undo_legacy(self, mf, manifest):
+        """v0.4 이하의 기록(원본 파일 사본)을 되돌리고, 되돌린 사본은 지웁니다."""
+        left = []
+        for m in manifest:
             path = Path(m["path"])
             if path.exists() and digest(path) != m["after"]:
                 print("복구한 뒤에 내용이 또 바뀐 파일입니다: %s" % path)
@@ -1074,6 +1217,7 @@ class Repair:
                     left.append(m)
                     continue
             write_safely(path, (mf.parent / m["file"]).read_bytes(), m["mode"])
+            (mf.parent / m["file"]).unlink()
             print("되돌림: %s" % path)
         if left:
             write_safely(mf, json.dumps(left, ensure_ascii=False).encode("utf-8"), 0o600)
