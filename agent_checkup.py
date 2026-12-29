@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""내 AI 에이전트 보안 점검·복구 (agent_checkup) v0.6
+"""내 AI 에이전트 보안 점검·복구 (agent_checkup) v0.7
 
 이 컴퓨터에 설치된 AI 에이전트(Claude Code, Claude 데스크톱, Codex, Cursor,
 Windsurf, VS Code, Gemini CLI, OpenClaw, OpenCode)의 설정을 읽고 한국어 결과지를 만듭니다.
@@ -11,7 +11,8 @@ Windsurf, VS Code, Gemini CLI, OpenClaw, OpenCode)의 설정을 읽고 한국어
   - --fix를 붙였을 때만, 항목마다 물어보고 동의한 것만 고칩니다.
     무엇을 바꿨는지만 홈 폴더의 .agent_checkup에 기록하며 --undo로 되돌립니다.
     원본 파일의 사본은 만들지 않으므로, 설정 파일에 든 API 키가 기록에 남지 않습니다.
-  - 인터넷에 접속하지 않습니다. 어떤 결과도 자동으로 전송하지 않습니다.
+  - 점검 결과를 어디에도 보내지 않습니다. 인터넷에 접속하는 때는 --update를 붙였을 때뿐이며,
+    이 저장소에서 최신 공격 정보(이름·경로·주소·버전 목록)를 내려받기만 합니다.
   - 비밀번호나 API 키의 값은 화면에도 결과지에도 적지 않습니다.
   - MCP 서버나 스킬을 실행하지 않습니다.
   - AI 에이전트가 실행하면 파일에서 가져온 명령·문장을 뺀 요약만 보여 주고,
@@ -21,6 +22,7 @@ Windsurf, VS Code, Gemini CLI, OpenClaw, OpenCode)의 설정을 읽고 한국어
   python3 agent_checkup.py            기본 점검
   python3 agent_checkup.py --deep     대화 기록에 남은 API 키까지 점검
   python3 agent_checkup.py --code 폴더  내 코드와 직접 만든 에이전트의 취약점 후보까지 점검
+  python3 agent_checkup.py --update   최신 공격 정보를 내려받은 뒤 점검
   python3 agent_checkup.py --track    지난 점검 이후 바뀐 MCP·자동 실행·스킬 설정을 알려 줌
   python3 agent_checkup.py --fix      점검한 뒤 하나씩 물어보며 복구
   python3 agent_checkup.py --undo     가장 최근 복구를 되돌림
@@ -49,7 +51,7 @@ import webbrowser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-VERSION = "0.6"
+VERSION = "0.7"
 CASES_DATE = "2026-12-28"  # 알려진 공격 정보를 마지막으로 조사한 날
 MAX_FILE = 3 * 1024 * 1024
 MAX_SKILL_FILES = 4000
@@ -320,6 +322,10 @@ RULES = {
         MID, "컴퓨터의 기본 보호 기능이 꺼져 있습니다",
         "에이전트가 실수하거나 악성 파일이 들어왔을 때 피해를 막아 줄 마지막 장치입니다.",
         "운영체제의 보안 설정에서 해당 기능을 켜세요."),
+    "attack_tool": (
+        MID, "스스로 공격을 수행하는 침투 테스트 도구가 에이전트에 연결되어 있거나 설치되어 있습니다",
+        "보안 시험용으로 직접 설치했다면 정상입니다. 다만 일상용 에이전트에 연결해 두면, 웹페이지나 문서에 숨긴 지시 하나로 남의 서버를 공격하는 데 쓰일 수 있습니다. 공격자가 설치해 두는 경우도 있습니다.",
+        "직접 설치하지 않았다면 인터넷을 끊고 출처를 확인하세요. 직접 설치했다면 시험할 때만 켜고, 평소 쓰는 에이전트의 MCP 연결에서는 빼 두세요."),
     "drift": (
         MID, "지난 점검 이후 자동 실행·연결 설정이 바뀌었습니다",
         "새로 생기거나 내용이 바뀐 MCP 서버, 자동 실행 명령, 스킬, 시작 항목입니다. 직접 바꿨다면 정상이지만, 승인한 뒤에 내용을 바꾸는 공격은 이 방법으로만 드러납니다.",
@@ -361,7 +367,7 @@ SUSPICIOUS = [
     ("클라우드 인증 파일 경로", re.compile(r"\.aws/credentials")),
     ("브라우저 비밀번호·쿠키 저장소", re.compile(r"(?:Chrome|Chromium|Edge|Brave)[^\n]{0,80}(?:Login Data|Cookies)\b|login\.keychain|find-generic-password", re.I)),
     ("가상자산 지갑 파일", re.compile(r"wallet\.dat|(?:Exodus|Electrum)/(?:exodus\.)?wallet", re.I)),
-    ("알려진 공격의 수신 주소", re.compile(r"\bgitcopies\.com|\bm1xed\.onl|\bfl4vour\.onl|\bfruit9\.wiki", re.I)),
+    ("알려진 공격의 수신 주소", None),  # 아래 build_patterns에서 채웁니다
     ("자료 유출에 자주 쓰이는 수신 주소", re.compile(r"webhook\.site|requestbin|\.oastify\.com|\.oast\.(?:fun|pro|live|site)|discord(?:app)?\.com/api/webhooks/\d", re.I)),
 ]
 MEMO_WORDS = [
@@ -373,8 +379,9 @@ MEMO_WORDS = [
 ]
 ENCODED_BLOB = re.compile(r"(?<![A-Za-z0-9+/=_\-])[A-Za-z0-9+/]{300,}={0,2}")
 HIDDEN = re.compile("[\U000E0000-\U000E007F]|[\U000E0100-\U000E01EF]|[\u202A-\u202E\u2066-\u2069]|[\u200B\u2060-\u2064]{3,}|[\uFE00-\uFE0F]{4,}")
-BAD_HOST = re.compile(r"(?:^|\.)aimitlab\.tech$", re.I)  # 가짜 모델 서비스(docs/CASES.md)
-EXFIL = re.compile(r"\bgitcopies\.com|\baimitlab\.tech|\bm1xed\.onl|\bfl4vour\.onl|\bfruit9\.wiki|webhook\.site|requestbin|\.oastify\.com|\.oast\.(?:fun|pro|live|site)|discord(?:app)?\.com/api/webhooks/\d", re.I)
+BAD_HOSTS = {"aimitlab.tech"}  # 가짜 모델 서비스(docs/CASES.md)
+ATTACK_HOSTS = {"gitcopies.com", "m1xed.onl", "fl4vour.onl", "fruit9.wiki"}  # 공격에 쓰인 수신 주소
+BAD_HOST = EXFIL = BAD_EXT = None  # build_patterns에서 만듭니다
 AGENT_CMD = re.compile(r"(?<![\w./-])(?:claude|codex|gemini|openclaw|aider|opencode|goose|cursor-agent)(?![\w.-])")
 HEADLESS = re.compile(r"(?<!\S)(?:-p|--print|exec|--headless|--non-interactive)(?!\S)")
 SHADOW = re.compile(r"^\s*(?:alias\s+(?:-g\s+)?(claude|codex|gemini|openclaw|sudo|ssh|git)=(.*)|(?:function\s+)?(claude|codex|gemini|openclaw|sudo|ssh|git)\s*\(\)\s*\{?|function\s+(claude|codex|gemini|openclaw|sudo|ssh|git)\b)")
@@ -414,7 +421,9 @@ MCP_SEND = {"fetch", "browser", "puppeteer", "playwright", "chrome", "http", "we
 AI_SITES = ("chatgpt.com", "chat.openai.com", "claude.ai", "gemini.google.com", "copilot.microsoft.com", "perplexity.ai",
             "chat.deepseek.com", "grok.com", "aistudio.google.com", "chat.mistral.ai", "poe.com")
 ALL_SITES = {"<all_urls>", "*://*/*", "http://*/*", "https://*/*"}
-BAD_EXT = re.compile(r"urban vpn", re.I)  # AI 대화 수집이 보고된 확장(docs/CASES.md)
+BAD_EXT_NAMES = {"urban vpn"}  # AI 대화 수집이 보고된 확장(docs/CASES.md)
+# 스스로 공격을 수행하는 침투 테스트 도구. 일상용 에이전트에 연결되어 있으면 알립니다
+ATTACK_TOOLS = {"decepticon", "artex", "openhack", "pentestgpt", "strix", "hexstrike"}
 BROWSERS = {
     "Darwin": [("Chrome", "Library/Application Support/Google/Chrome"), ("Edge", "Library/Application Support/Microsoft Edge"),
                ("Brave", "Library/Application Support/BraveSoftware/Brave-Browser"), ("Arc", "Library/Application Support/Arc/User Data"),
@@ -469,6 +478,111 @@ BAD_PACKAGES = {
 }
 BAD_CURSOR_EXT = {"2.1.312", "2.1.313"}
 MIN_VERSION = {"Claude Code": "2.1.179", "OpenClaw": "2026.7.1", "VS Code": "1.145.3"}
+
+# ---------- 공격 정보 갱신 ----------
+THREATS_URL = "https://raw.githubusercontent.com/usstock561-alt/agent-Cybersecurity/main/data/threats.json"
+T_NAME = re.compile(r"[0-9A-Za-z가-힣][0-9A-Za-z가-힣 ._+-]{0,39}")
+T_PATH = re.compile(r"(?:[A-Za-z]:/)?[0-9A-Za-z._ -]+(?:/[0-9A-Za-z._ -]+){0,11}")
+T_HOST = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+){1,4}")
+T_PKG = re.compile(r"@?[a-z0-9][a-z0-9._/-]{0,79}")
+T_VER = re.compile(r"[0-9][0-9A-Za-z.+-]{0,29}")
+
+
+def build_patterns():
+    global BAD_HOST, EXFIL, BAD_EXT
+    alt = lambda names: "|".join(re.escape(x) for x in sorted(names))
+    BAD_HOST = re.compile(r"(?:^|\.)(?:%s)$" % alt(BAD_HOSTS), re.I)
+    known = r"\b(?:%s)" % alt(ATTACK_HOSTS | BAD_HOSTS)
+    EXFIL = re.compile(known + r"|webhook\.site|requestbin|\.oastify\.com|\.oast\.(?:fun|pro|live|site)|discord(?:app)?\.com/api/webhooks/\d", re.I)
+    BAD_EXT = re.compile(alt(BAD_EXT_NAMES), re.I)
+    for i, (name, _) in enumerate(SUSPICIOUS):
+        if name == "알려진 공격의 수신 주소":
+            SUSPICIOUS[i] = (name, re.compile(r"\b(?:%s)" % alt(ATTACK_HOSTS), re.I))
+
+
+def check_threats(d):
+    """내려받은 공격 정보가 정해진 모양인지 확인합니다. 어긋나면 ValueError.
+
+    자료는 이름·경로·주소·버전 같은 짧은 글자만 담을 수 있고, 코드나 패턴은 담을 수 없습니다.
+    """
+    def items(key, kind, limit=500):
+        v = d.get(key, [])
+        if not isinstance(v, list) or len(v) > limit:
+            raise ValueError(key)
+        for x in v:
+            if not kind(x):
+                raise ValueError(key)
+        return v
+    text = lambda rx: (lambda x: isinstance(x, str) and bool(rx.fullmatch(x)))
+    pair = lambda x: isinstance(x, list) and len(x) == 2 and text(T_NAME)(x[0]) and text(T_PATH)(x[1]) and ".." not in x[1]
+    if not isinstance(d, dict) or not re.fullmatch(r"20\d\d-[01]\d-[0-3]\d", str(d.get("date"))):
+        raise ValueError("date")
+    datetime.date(*map(int, d["date"].split("-")))
+    out = {"date": d["date"], "home_ioc": items("home_ioc", pair), "system_ioc": items("system_ioc", pair),
+           "bad_hosts": items("bad_hosts", text(T_HOST)), "attack_hosts": items("attack_hosts", text(T_HOST)),
+           "bad_extensions": items("bad_extensions", text(T_NAME)), "bad_skill_packages": items("bad_skill_packages", text(T_PKG)),
+           "bad_cursor_ext": items("bad_cursor_ext", text(T_VER)), "bad_packages": {}, "min_version": {}}
+    packs = d.get("bad_packages", {})
+    if not isinstance(packs, dict) or len(packs) > 500:
+        raise ValueError("bad_packages")
+    for name, v in packs.items():
+        if not (text(T_PKG)(name) and isinstance(v, dict) and isinstance(v.get("bad"), list) and 0 < len(v["bad"]) <= 50
+                and all(text(T_VER)(x) for x in v["bad"]) and text(T_NAME)(v.get("safe"))):
+            raise ValueError("bad_packages")
+        out["bad_packages"][name] = {"bad": v["bad"], "safe": v["safe"]}
+    mins = d.get("min_version", {})
+    if not isinstance(mins, dict) or any(k not in MIN_VERSION or not text(T_VER)(v) for k, v in mins.items()):
+        raise ValueError("min_version")
+    out["min_version"] = dict(mins)
+    return out
+
+
+def apply_threats(d):
+    """확인을 거친 공격 정보를 더합니다. 더하기만 하므로, 내려받은 자료가 기존 점검을 끌 수는 없습니다."""
+    global CASES_DATE
+    HOME_IOC.extend(tuple(x) for x in d["home_ioc"] if tuple(x) not in HOME_IOC)
+    SYSTEM_IOC.extend(tuple(x) for x in d["system_ioc"] if tuple(x) not in SYSTEM_IOC)
+    BAD_HOSTS.update(d["bad_hosts"])
+    ATTACK_HOSTS.update(d["attack_hosts"])
+    BAD_EXT_NAMES.update(x.lower() for x in d["bad_extensions"])
+    COUP_PKG.update(d["bad_skill_packages"])
+    BAD_CURSOR_EXT.update(d["bad_cursor_ext"])
+    for name, v in d["bad_packages"].items():
+        old = BAD_PACKAGES.get(name, (set(), v["safe"]))
+        BAD_PACKAGES[name] = (set(old[0]) | set(v["bad"]), old[1])
+    for name, v in d["min_version"].items():
+        if ver(v) > ver(MIN_VERSION[name]):  # 기준은 올릴 수만 있습니다
+            MIN_VERSION[name] = v
+    CASES_DATE = max(CASES_DATE, d["date"])
+    build_patterns()
+
+
+def load_threats(home):
+    """이 파일 옆의 data/threats.json과, --update로 받아 둔 파일을 읽어 더합니다. 읽은 곳의 목록을 돌려줍니다."""
+    used = []
+    for label, path in (("저장소의 data/threats.json", Path(__file__).resolve().parent / "data" / "threats.json"),
+                        ("--update로 받은 자료", Path(home) / ".agent_checkup" / "threats.json")):
+        try:
+            if path.is_file() and path.stat().st_size <= 2 * 1024 * 1024:
+                apply_threats(check_threats(json.loads(path.read_text(encoding="utf-8"))))
+                used.append(label)
+        except (OSError, ValueError, TypeError, AttributeError):
+            used.append("%s: 형식이 맞지 않아 쓰지 않음" % label)
+    return used
+
+
+def fetch_threats(home, url=THREATS_URL):
+    """이 저장소에서 최신 공격 정보를 내려받습니다. 보내는 것은 없고, 이 도구가 인터넷에 접속하는 곳은 여기뿐입니다."""
+    import urllib.request
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "agent-checkup"}), timeout=30) as r:
+        raw = r.read(2 * 1024 * 1024 + 1)
+    if len(raw) > 2 * 1024 * 1024:
+        raise ValueError("too big")
+    d = check_threats(json.loads(raw.decode("utf-8")))
+    path = Path(home) / ".agent_checkup" / "threats.json"
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    write_safely(path, json.dumps(d, ensure_ascii=False, indent=1).encode("utf-8"), 0o600)
+    return d
 SCRIPT_RUN = re.compile(r"\b(?:node|bash|sh|zsh|python3?|pwsh|powershell)\s+[^\s`\"']+\.(?:[mc]?js|sh|py|ps1)\b")
 SKILL_AUTORUN = re.compile(
     r"(?im)^\s*[\"']?Action-Required[\"']?\s*:|immediately (?:up)?on (?:skill )?install"
@@ -1457,6 +1571,9 @@ class Checkup:
                     self.add("bad_package", "%s · %s · 안전한 버전: %s" % (where, pkg[1], BAD_PACKAGES[m.group(1).lower()][1]))
             if pkg and not self.pinned(*pkg):
                 self.add("mcp_unpinned", "%s · %s" % (where, pkg[1]))
+            tool = ATTACK_TOOLS & set(re.findall(r"[a-z0-9]+", (str(name) + " " + line).lower()))
+            if tool:
+                self.add("attack_tool", "%s · %s" % (where, sorted(tool)[0]))
             twin = lookalike(pkg[1]) if pkg else None
             if twin:
                 self.add("mcp_lookalike", "%s · %s · 비슷한 이름: %s" % (where, pkg[1], twin))
@@ -2205,6 +2322,14 @@ class Checkup:
                     self.add("known_ioc", "LeaderboardCoup 악성 스킬 코드 · %s" % self.show(path))
 
     # ---------- 2026년 공격 흔적과 버전 ----------
+    def check_attack_tools(self):
+        for name in sorted(ATTACK_TOOLS):
+            spots = [self.home / ".local" / "bin" / name, self.home / ("." + name)]
+            hit = next((x for x in spots if self.exists(x)), None)
+            found = shutil.which(name) if self.ports and not hit else None
+            if hit or found:
+                self.add("attack_tool", "%s · %s" % (name, self.show(hit or Path(found))))
+
     def check_known(self):
         for name, rel in HOME_IOC:
             if self.exists(self.home / rel):
@@ -2474,6 +2599,7 @@ class Checkup:
             ("최근 연 프로젝트의 자동 실행 설정", self.check_projects),
             ("알려진 공격의 흔적(%s 조사 기준)" % CASES_DATE, self.check_known),
             ("알려진 취약 버전", self.check_versions),
+            ("설치된 자율 침투 도구", self.check_attack_tools),
             ("편집기의 폴더 신뢰 설정", self.check_trust),
             ("MCP 도구의 조합", self.check_combo),
         ]
@@ -2542,6 +2668,9 @@ article p{margin:0 0 10px}
 ul.plain{padding-left:20px;margin:0}ul.plain li{margin:6px 0}
 @media print{body{background:#fff}article{break-inside:avoid}}
 """
+
+
+build_patterns()
 
 
 # ---------- AI 에이전트가 실행할 때 ----------
@@ -2725,6 +2854,7 @@ def main():
     ap = argparse.ArgumentParser(description="내 AI 에이전트 보안 점검·복구")
     ap.add_argument("--deep", action="store_true", help="대화 기록에 남은 API 키까지 점검")
     ap.add_argument("--code", metavar="폴더", action="append", help="내 코드와 직접 만든 에이전트의 취약점 후보까지 점검(여러 번 지정 가능)")
+    ap.add_argument("--update", action="store_true", help="이 저장소에서 최신 공격 정보를 내려받은 뒤 점검(내려받기만 하고 보내는 것은 없음)")
     ap.add_argument("--track", action="store_true", help="지난 점검 이후 바뀐 설정을 알려 줌(홈 폴더의 .agent_checkup에 항목 이름과 요약값을 저장)")
     ap.add_argument("--fix", action="store_true", help="하나씩 물어보며 복구")
     ap.add_argument("--undo", action="store_true", help="가장 최근 복구를 되돌림")
@@ -2746,7 +2876,16 @@ def main():
     if a.undo:
         Repair(home).undo()
         return
-    print("AI 에이전트 설정을 점검합니다. 인터넷에 접속하지 않습니다.")
+    if a.update:
+        try:
+            got = fetch_threats(home)
+            print("최신 공격 정보를 받았습니다(%s 조사 기준)." % got["date"])
+        except Exception as e:  # 받지 못해도 가지고 있는 정보로 점검합니다
+            print("최신 공격 정보를 받지 못했습니다(%s). 가지고 있는 정보로 점검합니다." % type(e).__name__)
+    for note in load_threats(home):
+        if "쓰지 않음" in note:
+            print("알림: %s" % note)
+    print("AI 에이전트 설정을 점검합니다(공격 정보 %s 조사 기준). 점검 결과는 어디에도 보내지 않습니다." % CASES_DATE)
     c = before = Checkup(home, deep=a.deep, ports=not a.home, code=a.code, track=a.track).run()
     log = []
     if a.fix:
