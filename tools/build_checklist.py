@@ -15,7 +15,7 @@ AREAS = [
     ("승인과 권한", "에이전트가 사람의 확인 없이 어디까지 할 수 있는지 봅니다.",
      ["no_approval", "alias_bypass", "bash_all", "bash_risky", "auto_mcp", "mcp_trust", "trust_off", "home_project"]),
     ("MCP 서버", "에이전트에 연결한 외부 도구의 접근 범위와 출처를 봅니다.",
-     ["fs_wide", "mcp_priv", "mcp_http", "mcp_shell", "mcp_unpinned", "mcp_lookalike", "mcp_combo"]),
+     ["fs_wide", "mcp_priv", "mcp_http", "mcp_shell", "mcp_unpinned", "mcp_lookalike", "mcp_combo", "attack_tool"]),
     ("스킬과 지시 파일", "에이전트가 그대로 따르는 문서에 악성 지시가 섞였는지 봅니다.",
      ["skill_exec", "skill_hidden", "skill_autorun", "skill_words", "memo_hidden", "memo_exec", "memo_words", "stray_rules"]),
     ("API 키와 로그인 정보", "키가 새어 나갈 수 있는 곳에 남아 있는지 봅니다.",
@@ -40,7 +40,7 @@ HEAD = """# AI 에이전트 보안 체크리스트
 
 AI 에이전트를 쓰는 개인이 확인할 보안 항목입니다. 도구가 자동으로 찾는 {auto}개와 사람이 직접 확인할 {manual}개로 나뉩니다.
 
-> 알려진 공격 정보는 **{date}**까지 조사한 것입니다. 이후에 나온 공격은 반영되어 있지 않습니다.
+> 알려진 공격 정보는 **{date}**까지 조사한 것입니다. 이후에 나온 공격은 `--update`로 최신 정보를 받아야 찾을 수 있습니다.
 
 - [먼저 할 일 5가지](#먼저-할-일-5가지)
 - [자동 점검](#자동-점검)
